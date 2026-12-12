@@ -128,6 +128,14 @@ extensions = ["go"]
     let project = temp_dir("project");
     let a = r#"package main
 
+import (
+    . "fmt"
+    "os"
+    "path/filepath"
+    "strings"
+    "sync"
+)
+
 func accumulate(values []int) int {
     total := 0
     for _, value := range values {
@@ -157,11 +165,13 @@ func accumulate(values []int) int {
             groups.iter().any(|group| {
                 group.clone_type == CloneType::Type2
                     && group.occurrences.iter().any(|occurrence| {
-                        index.files()[occurrence.file as usize].path.ends_with(name)
+                        let file = &index.files()[occurrence.file as usize];
+                        file.path.ends_with(name)
+                            && file.token_line(occurrence.start as usize) == 11
                     })
             })
         };
-        hits("a.go") && hits("b.go")
+        groups.len() == 1 && hits("a.go") && hits("b.go")
     };
     assert!(find_pair(), "first scan finds the Type-2 clone pair");
     assert!(
@@ -169,6 +179,14 @@ func accumulate(values []int) int {
         "second scan reuses the cache entry (grammar fingerprint round-trips)"
     );
     fs::remove_dir_all(&project).ok();
+
+    let imports_only = temp_dir("go-imports");
+    let header = "package main\n\nimport (\n    . \"fmt\"\n    \"os\"\n    \"path/filepath\"\n    \"strings\"\n    \"sync\"\n)\n\nfunc main() {\n    Println(\"hi\")\n}\n";
+    fs::write(imports_only.join("a.go"), header).unwrap();
+    fs::write(imports_only.join("b.go"), header.replace("sync", "time")).unwrap();
+    let index = SourceIndex::build_with_cache(&imports_only, &config, None).expect("index builds");
+    assert!(index.find_clones(&config).is_empty());
+    fs::remove_dir_all(&imports_only).ok();
     fs::remove_dir_all(&grammars).ok();
 }
 

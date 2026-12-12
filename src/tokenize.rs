@@ -40,11 +40,16 @@ fn collect(tree: &Tree, tables: &KindTables, source: &str, tokens: &mut Vec<Toke
     let mut stack: Vec<(u32, u16)> = Vec::new();
     'walk: loop {
         let node = cursor.node();
-        if !(node.is_extra() || node.is_missing() || node.is_error()) {
+        let kind_id = node.kind_id();
+        let skipped = node.is_extra()
+            || node.is_missing()
+            || node.is_error()
+            || tables.skip.get(kind_id as usize).copied().unwrap_or(false);
+        if !skipped {
             if node.child_count() == 0 {
                 push_token(&node, tables, source, tokens);
             } else {
-                stack.push((tokens.len() as u32, node.kind_id()));
+                stack.push((tokens.len() as u32, kind_id));
                 cursor.goto_first_child();
                 continue;
             }
@@ -59,7 +64,9 @@ fn collect(tree: &Tree, tables: &KindTables, source: &str, tokens: &mut Vec<Toke
             let Some((first, kind_id)) = stack.pop() else {
                 return;
             };
-            apply_marking(tokens, first, kind_id, tables);
+            if !stack.is_empty() {
+                apply_marking(tokens, first, kind_id, tables);
+            }
         }
     }
 }
@@ -136,7 +143,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::language::{is_container_kind, is_unit_kind};
+    use crate::language::{is_container_kind, is_import_kind, is_unit_kind};
     use crate::model::TokenKind;
 
     fn texts<'a>(source: &'a str, tokens: &[Token]) -> Vec<&'a str> {
@@ -219,8 +226,50 @@ mod tests {
         assert!(texts.contains(&"main"));
     }
 
-    fn reference_collect(node: Node<'_>, source: &str, tokens: &mut Vec<Token>) {
-        if node.is_extra() || node.is_missing() || node.is_error() {
+    #[test]
+    fn imports_are_skipped_and_file_root_is_not_container() {
+        let rust = "extern crate core;\nuse std::fs::File;\nfn main() { println!(\"hi\"); }\n";
+        let rust_tokens = tokenize(rust, LanguageId::RUST).unwrap();
+        assert_eq!(texts(rust, &rust_tokens)[0], "fn");
+        assert!(!rust_tokens[0].container_start());
+
+        let py = "from __future__ import annotations\nimport os.path\nfrom a.b import c\ndef f():\n    return 1\n";
+        let py_tokens = tokenize(py, LanguageId::PYTHON).unwrap();
+        assert_eq!(texts(py, &py_tokens)[0], "def");
+        assert!(!py_tokens[0].container_start());
+
+        let js = "import x from './x';\nasync function f() {\n    using h = open();\n    return import('./y');\n}\n";
+        let js_tokens = tokenize(js, LanguageId::JAVASCRIPT).unwrap();
+        let js_texts = texts(js, &js_tokens);
+        assert_eq!(js_texts[0], "async");
+        assert!(js_texts.contains(&"using"));
+        assert!(js_texts.contains(&"import"));
+
+        let ts = "import { a } from './a';\nimport b = Ns.B;\nfunction f() { return 1; }\n";
+        let ts_tokens = tokenize(ts, LanguageId::TYPESCRIPT).unwrap();
+        assert_eq!(texts(ts, &ts_tokens)[0], "function");
+
+        let cpp = "#include <vector>\nusing std::vector;\nint main() { return 0; }\n";
+        let cpp_tokens = tokenize(cpp, LanguageId::CPP).unwrap();
+        assert_eq!(texts(cpp, &cpp_tokens)[0], "int");
+        assert!(!cpp_tokens[0].container_start());
+
+        let only_uses = "use std::fs::File;\nuse std::io::Read;\n";
+        assert!(tokenize(only_uses, LanguageId::RUST).unwrap().is_empty());
+    }
+
+    fn reference_collect(
+        node: Node<'_>,
+        language: &str,
+        is_root: bool,
+        source: &str,
+        tokens: &mut Vec<Token>,
+    ) {
+        if node.is_extra()
+            || node.is_missing()
+            || node.is_error()
+            || is_import_kind(node.kind(), language)
+        {
             return;
         }
         if node.child_count() == 0 {
@@ -243,9 +292,10 @@ mod tests {
         let first = tokens.len();
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            reference_collect(child, source, tokens);
+            reference_collect(child, language, false, source, tokens);
         }
-        if tokens.len() > first && is_unit_kind(node.kind(), &KindOverrides::default()) {
+        if !is_root && tokens.len() > first && is_unit_kind(node.kind(), &KindOverrides::default())
+        {
             let last = tokens.len() - 1;
             if is_container_kind(node.kind(), &KindOverrides::default()) {
                 tokens[first].set_container_start();
@@ -267,7 +317,13 @@ mod tests {
         parser.set_language(&language.grammar()).unwrap();
         let tree = parser.parse(source, None).unwrap();
         let mut tokens = Vec::new();
-        reference_collect(tree.root_node(), source, &mut tokens);
+        reference_collect(
+            tree.root_node(),
+            &language.name(),
+            true,
+            source,
+            &mut tokens,
+        );
         tokens
     }
 
@@ -304,19 +360,19 @@ mod tests {
             (LanguageId::RUST, "fn broken( { let x = ; }"),
             (
                 LanguageId::RUST,
-                "// c\nfn a() -> i32 { if x { 1 } else { 2 } }\nstruct S { f: u8 }\n",
+                "// c\nuse std::fs::File;\nfn a() -> i32 { if x { 1 } else { 2 } }\nstruct S { f: u8 }\n",
             ),
             (
                 LanguageId::PYTHON,
-                "def f(a):\n    for i in a:\n        if i:\n            pass\n    return None\n",
+                "import os.path\nfrom foo.bar import baz\ndef f(a):\n    for i in a:\n        if i:\n            pass\n    return None\n",
             ),
             (
                 LanguageId::JAVASCRIPT,
-                "function f() { return `t${x}`; }\nclass A {}\n",
+                "import x from './x';\nfunction f() { using r = open(); return `t${x}`; }\nclass A {}\n",
             ),
             (
                 LanguageId::TYPESCRIPT,
-                "interface I { x: number }\nconst f = <T,>(a: T): T => a;\n",
+                "import { a } from './a';\nimport b = Ns.B;\ninterface I { x: number }\nconst f = <T,>(a: T): T => a;\n",
             ),
             (
                 LanguageId::TSX,
@@ -324,7 +380,7 @@ mod tests {
             ),
             (
                 LanguageId::CPP,
-                "#include <vector>\nint main() { auto l = [](int x) { return x; }; return l(0); }\n",
+                "#include <vector>\nusing std::vector;\nint main() { auto l = [](int x) { return x; }; return l(0); }\n",
             ),
             (
                 LanguageId::C,

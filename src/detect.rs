@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::encode;
 use crate::fast_hash::{FastMap, FastSet};
-use crate::model::{CloneGroup, CloneType, Occurrence, SourceFile, SpanMeta};
+use crate::model::{CloneGroup, CloneType, Occurrence, SourceFile, SpanMeta, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Candidate {
@@ -56,7 +56,7 @@ fn frequent_unit_groups(
         }
     }
     let length = |o: &Occurrence| o.end - o.start;
-    units.retain(|occ| files[occ.file as usize].line_span(occ) >= config.min_lines);
+    units.retain(|occ| meets_min_lines(files[occ.file as usize], occ, config.min_lines));
     units.sort_unstable_by_key(|o| (std::cmp::Reverse(length(o)), *o));
     units.dedup();
     units
@@ -647,9 +647,8 @@ fn finalize_pair(
 ) -> Vec<(Occurrence, Occurrence)> {
     let mut chain = chain_merge(matches);
     chain.retain(|(a, b)| {
-        let lines_a = files[a.file as usize].line_span(a);
-        let lines_b = files[b.file as usize].line_span(b);
-        lines_a.min(lines_b) >= config.min_lines
+        meets_min_lines(files[a.file as usize], a, config.min_lines)
+            && meets_min_lines(files[b.file as usize], b, config.min_lines)
     });
     chain
 }
@@ -1047,12 +1046,10 @@ fn cluster(
             .map(|o| (o.end - o.start) as usize)
             .min()
             .unwrap_or(0);
-        let line_count = merged
+        if !merged
             .iter()
-            .map(|o| files[o.file as usize].line_span(o))
-            .min()
-            .unwrap_or(0);
-        if line_count < config.min_lines {
+            .all(|o| meets_min_lines(files[o.file as usize], o, config.min_lines))
+        {
             continue;
         }
         if config.filter_boilerplate && is_boilerplate(files, &merged) {
@@ -1644,12 +1641,19 @@ const LOGIC_MARKERS: &[&str] = &[
     "continue",
 ];
 
+fn meets_min_lines(file: &SourceFile, occ: &Occurrence, min_lines: usize) -> bool {
+    file.line_span(occ) >= min_lines && file.code_lines(occ) >= min_lines
+}
+
 fn is_boilerplate(files: &[&SourceFile], occurrences: &[Occurrence]) -> bool {
     occurrences.iter().all(|occ| {
         let file = files[occ.file as usize];
         !file.tokens[occ.start as usize..occ.end as usize]
             .iter()
             .any(|token| {
+                if token.kind != TokenKind::Fixed.as_u8() {
+                    return false;
+                }
                 let text = &file.text[token.start as usize..token.end as usize];
                 LOGIC_MARKERS.contains(&text)
             })
@@ -2333,21 +2337,152 @@ fn parameterized2(previous: u32, start: usize, index: usize, tag: u64) -> u64 {
 
     #[test]
     fn import_blocks_are_not_reported() {
+        let rust_uses = "use core;\nuse rand::Rng;\nuse rand::distributions::{IndependentSample, Range};\nuse std;\nuse std::fs::File;\nuse std::io::BufRead;\nuse std::io::BufReader;\nuse std::io::prelude::*;\n";
         let a = file(
             "a.rs",
-            r#"use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use serde::Serialize;
-"#,
+            &format!(
+                "{rust_uses}use std::path::PathBuf;\n\nfn main() {{\n    println!(\"Hello, world!\");\n}}\n"
+            ),
         );
         let b = file(
             "b.rs",
-            r#"use core::mem::size_of;
-use core::fmt::{Debug, Display};
-use anyhow::Result;
-"#,
+            &format!(
+                "{rust_uses}use std::path::Path;\n\nfn main() {{\n    println!(\"Hello, world!\");\n}}\n"
+            ),
         );
+        assert!(detect(&[&a, &b], &Config::default()).is_empty());
         assert!(detect(&[&a, &b], &config()).is_empty());
+
+        let three = Config {
+            min_lines: 3,
+            ..Config::default()
+        };
+        let groups = detect(&[&a, &b], &three);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            occurrence_lines(&groups[0], &[&a, &b]),
+            vec![(11, 13), (11, 13)]
+        );
+
+        let a_with_fn = file("a.rs", &format!("{rust_uses}use std::path::PathBuf;\n{FN}"));
+        let b_with_fn = file("b.rs", &format!("{rust_uses}use std::path::Path;\n{FN}"));
+        let fn_groups = detect(&[&a_with_fn, &b_with_fn], &Config::default());
+        assert_eq!(fn_groups.len(), 1);
+        assert_eq!(
+            occurrence_lines(&fn_groups[0], &[&a_with_fn, &b_with_fn]),
+            vec![(11, 20), (11, 20)]
+        );
+    }
+
+    #[test]
+    fn local_imports_inside_function_or_module_do_not_inflate_clone_lines() {
+        let uses = "    use core;\n    use rand::Rng;\n    use std::fs::File;\n    use std::io::BufRead;\n    use std::io::BufReader;\n    use std::io::prelude::*;\n";
+        let fn_a = file(
+            "a.rs",
+            &format!(
+                "fn main() {{\n{uses}    use std::path::PathBuf;\n    println!(\"Hello, world!\");\n}}\n"
+            ),
+        );
+        let fn_b = file(
+            "b.rs",
+            &format!(
+                "fn main() {{\n{uses}    use std::path::Path;\n    println!(\"Hello, world!\");\n}}\n"
+            ),
+        );
+        assert!(detect(&[&fn_a, &fn_b], &Config::default()).is_empty());
+
+        let mod_a = file(
+            "a.rs",
+            &format!(
+                "mod inner {{\n{uses}    use std::path::PathBuf;\n    fn main() {{\n        println!(\"Hello, world!\");\n    }}\n}}\n"
+            ),
+        );
+        let mod_b = file(
+            "b.rs",
+            &format!(
+                "mod inner {{\n{uses}    use std::path::Path;\n    fn main() {{\n        println!(\"Hello, world!\");\n    }}\n}}\n"
+            ),
+        );
+        assert!(detect(&[&mod_a, &mod_b], &Config::default()).is_empty());
+    }
+
+    #[test]
+    fn imports_are_ignored_across_languages() {
+        let py_a = file_with(
+            "a.py",
+            "from my_pkg.sub_pkg import (\n    Alpha,\n    Beta,\n    Gamma,\n    Delta,\n    Epsilon,\n    Zeta,\n)\n\ndef main():\n    print(\"hi\")\n",
+            LanguageId::PYTHON,
+        );
+        let py_b = file_with(
+            "b.py",
+            "from other_pkg.sub_pkg import (\n    One,\n    Two,\n    Three,\n    Four,\n    Five,\n    Six,\n)\n\ndef main():\n    print(\"hi\")\n",
+            LanguageId::PYTHON,
+        );
+        assert!(detect(&[&py_a, &py_b], &config()).is_empty());
+
+        let ts_a = file_with(
+            "a.ts",
+            "import { a } from './a';\nimport { b } from './b';\nimport { c } from './c';\nimport { d } from './d';\nimport { e } from './e';\nimport { f } from './f';\nimport g = Ns.G;\n\nfunction main() {\n    console.log('hi');\n}\n",
+            LanguageId::TYPESCRIPT,
+        );
+        let ts_b = file_with(
+            "b.ts",
+            "import { a } from './a';\nimport { b } from './b';\nimport { c } from './c';\nimport { d } from './d';\nimport { e } from './e';\nimport { f } from './f';\nimport h = Ns.H;\n\nfunction main() {\n    console.log('hi');\n}\n",
+            LanguageId::TYPESCRIPT,
+        );
+        assert!(detect(&[&ts_a, &ts_b], &config()).is_empty());
+
+        let reexport_a = file_with(
+            "a.ts",
+            "export {\n    Alpha,\n    Beta,\n    Gamma,\n    Delta,\n    Epsilon,\n} from \".\";\n",
+            LanguageId::TYPESCRIPT,
+        );
+        let reexport_b = file_with(
+            "b.ts",
+            "export {\n    One,\n    Two,\n    Three,\n    Four,\n    Five,\n} from \".\";\n",
+            LanguageId::TYPESCRIPT,
+        );
+        assert!(detect(&[&reexport_a, &reexport_b], &config()).is_empty());
+
+        let cpp_a = file_with(
+            "a.cpp",
+            "#include <algorithm>\n#include <array>\n#include <cstdio>\n#include <iostream>\n#include <map>\n#include <string>\n#include <vector>\nusing std::vector;\n\nint main() {\n    return 0;\n}\n",
+            LanguageId::CPP,
+        );
+        let cpp_b = file_with(
+            "b.cpp",
+            "#include <algorithm>\n#include <array>\n#include <cstdio>\n#include <iostream>\n#include <map>\n#include <string>\n#include <list>\nusing std::list;\n\nint main() {\n    return 0;\n}\n",
+            LanguageId::CPP,
+        );
+        assert!(detect(&[&cpp_a, &cpp_b], &config()).is_empty());
+    }
+
+    #[test]
+    fn js_using_resource_declaration_is_still_detected() {
+        let js_a = file_with(
+            "a.js",
+            "function work(path) {\n    using handle = openFile(path);\n    const first = handle.read();\n    const second = first + 1;\n    return second * 2;\n}\n",
+            LanguageId::JAVASCRIPT,
+        );
+        let js_b = file_with(
+            "b.js",
+            "function run(target) {\n    using file = openFile(target);\n    const a = file.read();\n    const b = a + 1;\n    return b * 2;\n}\n",
+            LanguageId::JAVASCRIPT,
+        );
+        assert_eq!(detect(&[&js_a, &js_b], &config()).len(), 1);
+    }
+
+    #[test]
+    fn file_root_does_not_merge_boilerplate_and_small_function() {
+        let a = file(
+            "a.rs",
+            "pub struct Alpha {\n    pub f1: i32,\n    pub f2: i32,\n    pub f3: i32,\n    pub f4: i32,\n    pub f5: i32,\n}\n\nfn main() {\n    println!(\"hi\");\n}\n",
+        );
+        let b = file(
+            "b.rs",
+            "pub struct Beta {\n    pub x1: i32,\n    pub x2: i32,\n    pub x3: i32,\n    pub x4: i32,\n    pub x5: i32,\n}\n\nfn main() {\n    println!(\"hi\");\n}\n",
+        );
+        assert!(detect(&[&a, &b], &Config::default()).is_empty());
     }
 
     #[test]

@@ -73,6 +73,7 @@ fn corpus_precision_and_recall() {
         ("rename_javascript", &[("a.js", "b.js")]),
         ("rename_tsx", &[("a.tsx", "b.tsx")]),
         ("added_line", &[]),
+        ("import_detect", &[]),
         ("same_file", &[("a.rs", "a.rs")]),
         ("unrelated", &[]),
         ("constants", &[("a.rs", "b.rs")]),

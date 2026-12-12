@@ -348,12 +348,6 @@ fn token_span_for_lines(
     (start < end).then_some((start, end))
 }
 
-fn line_span(file: &SourceFile, start: usize, end: usize) -> usize {
-    let first = file.token_line(start) as usize;
-    let last = file.token_end_line(end - 1) as usize;
-    last.saturating_sub(first) + 1
-}
-
 fn find_clones_in_index(
     index: &SourceIndex,
     config: &Config,
@@ -455,7 +449,7 @@ fn find_clones_for_region_in_index(
             groups: Vec::new(),
         });
     };
-    let region_lines = line_span(file, span_start, span_end);
+    let region_lines = file.code_lines_in_range(span_start, span_end);
     let min_lines = params
         .min_lines
         .unwrap_or(config.min_lines.min(region_lines));

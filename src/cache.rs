@@ -11,7 +11,7 @@ use crate::model::{
     FLAG_CONTAINER_START, FLAG_UNIT_END, FLAG_UNIT_START, Slice, SourceFile, Token, TokenKind,
 };
 
-const MAGIC: &[u8; 8] = b"DUPCDT13";
+const MAGIC: &[u8; 8] = b"DUPCDT14";
 const HEADER_BYTES: usize = 52;
 const MAX_PRUNE_PATH_BYTES: usize = 128 * 1024;
 

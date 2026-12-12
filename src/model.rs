@@ -353,6 +353,37 @@ impl SourceFile {
         last.saturating_sub(first) + 1
     }
 
+    pub fn code_lines(&self, occurrence: &Occurrence) -> usize {
+        self.code_lines_in_range(occurrence.start as usize, occurrence.end as usize)
+    }
+
+    pub fn code_lines_in_range(&self, start: usize, end: usize) -> usize {
+        let end = end.min(self.tokens.len());
+        if start >= end {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut last_counted = 0u32;
+        let mut next_line_start = 0u32;
+        for token in &self.tokens[start..end] {
+            if last_counted > 0 && token.end <= next_line_start {
+                continue;
+            }
+            let first = self.line_at(token.start);
+            let last = self.line_at(token.end.saturating_sub(1));
+            if last > last_counted {
+                count += (last - first.max(last_counted + 1) + 1) as usize;
+                last_counted = last;
+                next_line_start = self
+                    .line_starts
+                    .get(last_counted as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+            }
+        }
+        count
+    }
+
     pub fn for_each_window_signature(
         &self,
         window: usize,
@@ -410,4 +441,50 @@ pub struct CloneGroup {
     pub occurrences: Vec<Occurrence>,
     pub token_count: usize,
     pub clone_type: CloneType,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::tokenize::tokenize;
+
+    fn rust_file(source: &str) -> SourceFile {
+        SourceFile::new(
+            PathBuf::from("a.rs"),
+            LanguageId::RUST,
+            source.to_string(),
+            tokenize(source, LanguageId::RUST).unwrap(),
+            None,
+            0,
+        )
+    }
+
+    #[test]
+    fn code_lines_excludes_blank_comment_and_import_lines() {
+        let source = "fn main() {\n    use std::fs::File;\n    use std::io::Read;\n    // comment\n\n    println!(\"hi\");\n}\n";
+        let file = rust_file(source);
+        let all = Occurrence {
+            file: 0,
+            start: 0,
+            end: file.tokens.len() as u32,
+        };
+        assert_eq!(file.line_span(&all), 7);
+        assert_eq!(file.code_lines(&all), 3);
+        assert_eq!(file.code_lines_in_range(0, 0), 0);
+    }
+
+    #[test]
+    fn code_lines_counts_multiline_tokens() {
+        let source = "fn msg() -> &'static str {\n    \"line1\nline2\nline3\"\n}\n";
+        let file = rust_file(source);
+        let all = Occurrence {
+            file: 0,
+            start: 0,
+            end: file.tokens.len() as u32,
+        };
+        assert_eq!(file.line_span(&all), 5);
+        assert_eq!(file.code_lines(&all), 5);
+    }
 }

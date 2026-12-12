@@ -59,10 +59,6 @@ const CONTAINER_KINDS: &[&str] = &[
     "block",
     "statement_block",
     "compound_statement",
-    "program",
-    "module",
-    "source_file",
-    "translation_unit",
     "declaration_list",
     "class_body",
     "interface_body",
@@ -74,7 +70,7 @@ const CONTAINER_KINDS: &[&str] = &[
 
 const UNIT_KINDS: &[&str] = &[
     "declaration",
-    "preproc_include",
+    "module",
     "preproc_def",
     "preproc_ifdef",
     "preproc_if",
@@ -87,6 +83,21 @@ const UNIT_KINDS: &[&str] = &[
     "while_expression",
     "loop_expression",
     "match_expression",
+];
+
+const IMPORT_KINDS: &[&str] = &[
+    "use_declaration",
+    "extern_crate_declaration",
+    "import_statement",
+    "import_from_statement",
+    "future_import_statement",
+    "import_alias",
+    "import_declaration",
+    "import_header",
+    "import_list",
+    "using_directive",
+    "namespace_use_declaration",
+    "preproc_include",
 ];
 
 /// Extra tree-sitter node kind names a plugin grammar wants classified beyond
@@ -106,6 +117,13 @@ pub(crate) struct KindTables {
     pub(crate) classify: Vec<TokenKind>,
     pub(crate) unit: Vec<bool>,
     pub(crate) container: Vec<bool>,
+    pub(crate) skip: Vec<bool>,
+}
+
+pub(crate) fn is_import_kind(kind: &str, language: &str) -> bool {
+    // JavaScript's `using_declaration` is executable resource disposal, not a
+    // C++ `using` import.
+    IMPORT_KINDS.contains(&kind) || (language == "cpp" && kind == "using_declaration")
 }
 
 pub(crate) fn is_container_kind(kind: &str, overrides: &KindOverrides) -> bool {
@@ -140,12 +158,13 @@ pub(crate) fn classify(kind: &str, overrides: &KindOverrides) -> TokenKind {
     }
 }
 
-fn build_kind_tables(grammar: Language, overrides: &KindOverrides) -> KindTables {
+fn build_kind_tables(language: &str, grammar: Language, overrides: &KindOverrides) -> KindTables {
     let count = grammar.node_kind_count();
     let mut tables = KindTables {
         classify: vec![TokenKind::Fixed; count],
         unit: vec![false; count],
         container: vec![false; count],
+        skip: vec![false; count],
     };
     for id in 0..count {
         let Some(kind) = grammar.node_kind_for_id(id as u16) else {
@@ -154,6 +173,7 @@ fn build_kind_tables(grammar: Language, overrides: &KindOverrides) -> KindTables
         tables.classify[id] = classify(kind, overrides);
         tables.unit[id] = is_unit_kind(kind, overrides);
         tables.container[id] = is_container_kind(kind, overrides);
+        tables.skip[id] = is_import_kind(kind, language);
     }
     tables
 }
@@ -222,6 +242,7 @@ impl LanguageDef {
         self.kind_tables
             .get_or_init(|| {
                 Arc::new(build_kind_tables(
+                    &self.name,
                     self.grammar.clone(),
                     &self.kind_overrides,
                 ))
@@ -595,6 +616,32 @@ mod tests {
         // Defaults still apply alongside overrides.
         assert_eq!(classify("identifier", &overrides), TokenKind::Identifier);
         assert!(is_unit_kind("if_statement", &overrides));
+    }
+
+    #[test]
+    fn import_kinds_exclude_js_resource_using() {
+        assert!(is_import_kind("use_declaration", "rust"));
+        assert!(is_import_kind("extern_crate_declaration", "rust"));
+        assert!(is_import_kind("import_statement", "python"));
+        assert!(is_import_kind("import_from_statement", "python"));
+        assert!(is_import_kind("future_import_statement", "python"));
+        assert!(is_import_kind("import_statement", "javascript"));
+        assert!(!is_import_kind("using_declaration", "javascript"));
+        assert!(is_import_kind("import_alias", "typescript"));
+        assert!(is_import_kind("preproc_include", "c"));
+        assert!(is_import_kind("using_declaration", "cpp"));
+        assert!(is_import_kind("import_declaration", "go"));
+    }
+
+    #[test]
+    fn file_roots_are_not_container_kinds() {
+        let defaults = KindOverrides::default();
+        for root in ["source_file", "program", "module", "translation_unit"] {
+            assert!(!is_container_kind(root, &defaults), "{root}");
+        }
+        assert!(is_container_kind("block", &defaults));
+        assert!(is_container_kind("statement_block", &defaults));
+        assert!(is_container_kind("compound_statement", &defaults));
     }
 
     fn parses(language: LanguageId, source: &str) -> bool {
