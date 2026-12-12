@@ -8,4 +8,4 @@ repository = "https://github.com/crlcrl1/dup-detector"
 
 [language_servers.dup-detector]
 name = "dup-detector"
-languages = ["Rust", "Python", "JavaScript", "TypeScript", "TSX", "C", "C++"]
+languages = ["Rust", "Python", "JavaScript", "TypeScript", "TSX", "C", "C++", "HTML"]

@@ -48,4 +48,4 @@ If the binary is not on your `PATH`, set an absolute path:
 
 ## Supported languages
 
-Rust, Python, JavaScript, TypeScript, TSX, C and C++.
+Rust, Python, JavaScript, TypeScript, TSX, C, C++ and HTML.

@@ -29,7 +29,7 @@ max_bucket = 32          # larger seed buckets are refined by longer spans; gene
 seed_window = 8          # seed window length in tokens
 max_groups = 100         # omit / comment out for no limit
 parameterize_literals = true
-languages = ["rust", "python", "javascript", "typescript", "tsx", "c", "cpp"]
+languages = ["rust", "python", "javascript", "typescript", "tsx", "c", "cpp", "html"]
 no_ignore = false         # also scan files excluded by .gitignore/.ignore rules
 include_hidden = false    # also scan dot-directories like .github (off by default)
 max_file_bytes = 2097152   # skip files larger than 2 MiB
@@ -69,7 +69,7 @@ stale tokens even when the source file itself is unchanged.
 ## Grammar plugins
 
 Besides the built-in languages (rust, python, javascript, typescript, tsx, c,
-cpp), any tree-sitter grammar can be added at runtime — no recompiling. The
+cpp, html), any tree-sitter grammar can be added at runtime — no recompiling. The
 fastest way is one command:
 
 ```bash

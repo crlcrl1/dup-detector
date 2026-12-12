@@ -30,7 +30,8 @@
     "onLanguage:typescript",
     "onLanguage:typescriptreact",
     "onLanguage:c",
-    "onLanguage:cpp"
+    "onLanguage:cpp",
+    "onLanguage:html"
   ],
   "main": "./out/extension.js",
   "contributes": {

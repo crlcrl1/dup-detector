@@ -72,6 +72,7 @@ fn corpus_precision_and_recall() {
         ("rename_typescript", &[("a.ts", "b.ts")]),
         ("rename_javascript", &[("a.js", "b.js")]),
         ("rename_tsx", &[("a.tsx", "b.tsx")]),
+        ("rename_html", &[("a.html", "b.html")]),
         ("added_line", &[]),
         ("import_detect", &[]),
         ("same_file", &[("a.rs", "a.rs")]),
@@ -105,7 +106,7 @@ fn corpus_precision_and_recall() {
     assert!(recall >= 0.9, "recall {recall}");
     assert_eq!(
         (true_positives, false_positives, false_negatives),
-        (9, 0, 0)
+        (10, 0, 0)
     );
 }
 
@@ -132,6 +133,7 @@ fn renamed_clones_are_type2() {
         "rename_typescript",
         "rename_javascript",
         "rename_tsx",
+        "rename_html",
     ] {
         let (index, groups) = scan(case, &config);
         assert_eq!(groups.len(), 1, "{case}: expected a single group");

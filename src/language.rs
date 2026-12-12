@@ -53,6 +53,9 @@ const LITERAL_KINDS: &[&str] = &[
     "raw_string_content",
     "system_lib_string",
     "char",
+    "attribute_value",
+    "text",
+    "entity",
 ];
 
 const CONTAINER_KINDS: &[&str] = &[
@@ -83,6 +86,9 @@ const UNIT_KINDS: &[&str] = &[
     "while_expression",
     "loop_expression",
     "match_expression",
+    "element",
+    "script_element",
+    "style_element",
 ];
 
 const IMPORT_KINDS: &[&str] = &[
@@ -99,6 +105,8 @@ const IMPORT_KINDS: &[&str] = &[
     "namespace_use_declaration",
     "preproc_include",
 ];
+
+const SKIP_KINDS: &[&str] = &["doctype"];
 
 /// Extra tree-sitter node kind names a plugin grammar wants classified beyond
 /// the built-in heuristics. Matches are exact and take precedence over the
@@ -124,6 +132,10 @@ pub(crate) fn is_import_kind(kind: &str, language: &str) -> bool {
     // JavaScript's `using_declaration` is executable resource disposal, not a
     // C++ `using` import.
     IMPORT_KINDS.contains(&kind) || (language == "cpp" && kind == "using_declaration")
+}
+
+pub(crate) fn is_skip_kind(kind: &str, language: &str) -> bool {
+    is_import_kind(kind, language) || SKIP_KINDS.contains(&kind)
 }
 
 pub(crate) fn is_container_kind(kind: &str, overrides: &KindOverrides) -> bool {
@@ -173,7 +185,7 @@ fn build_kind_tables(language: &str, grammar: Language, overrides: &KindOverride
         tables.classify[id] = classify(kind, overrides);
         tables.unit[id] = is_unit_kind(kind, overrides);
         tables.container[id] = is_container_kind(kind, overrides);
-        tables.skip[id] = is_import_kind(kind, language);
+        tables.skip[id] = is_skip_kind(kind, language);
     }
     tables
 }
@@ -410,6 +422,12 @@ fn register_builtins(registry: &mut LanguageRegistry) {
             ],
             tree_sitter_cpp::LANGUAGE.into(),
         ),
+        builtin_spec(
+            "html",
+            &["htm"],
+            &["html", "htm"],
+            tree_sitter_html::LANGUAGE.into(),
+        ),
     ];
     for spec in builtins {
         registry
@@ -437,8 +455,9 @@ impl LanguageId {
     pub const TSX: LanguageId = LanguageId(4);
     pub const C: LanguageId = LanguageId(5);
     pub const CPP: LanguageId = LanguageId(6);
+    pub const HTML: LanguageId = LanguageId(7);
 
-    pub const ALL: [LanguageId; 7] = [
+    pub const ALL: [LanguageId; 8] = [
         LanguageId::RUST,
         LanguageId::PYTHON,
         LanguageId::JAVASCRIPT,
@@ -446,6 +465,7 @@ impl LanguageId {
         LanguageId::TSX,
         LanguageId::C,
         LanguageId::CPP,
+        LanguageId::HTML,
     ];
 
     pub(crate) const fn index(self) -> u32 {
@@ -541,6 +561,24 @@ mod tests {
     }
 
     #[test]
+    fn maps_html_extensions() {
+        for ext in ["html", "htm", "HTML", "Htm"] {
+            assert_eq!(
+                LanguageId::from_extension(ext),
+                Some(LanguageId::HTML),
+                "extension {ext}"
+            );
+        }
+        for name in ["html", "HTML", "htm"] {
+            assert_eq!(
+                LanguageId::from_name(name),
+                Some(LanguageId::HTML),
+                "name {name}"
+            );
+        }
+    }
+
+    #[test]
     fn extension_matching_is_case_insensitive() {
         assert_eq!(LanguageId::from_extension("CPP"), Some(LanguageId::CPP));
         assert_eq!(LanguageId::from_extension("Rs"), Some(LanguageId::RUST));
@@ -569,6 +607,14 @@ mod tests {
             LanguageId::from_path(path(&["src", "lib.rs"])),
             Some(LanguageId::RUST)
         );
+        assert_eq!(
+            LanguageId::from_path(path(&["templates", "index.html"])),
+            Some(LanguageId::HTML)
+        );
+        assert_eq!(
+            LanguageId::from_path(path(&["templates", "legacy.htm"])),
+            Some(LanguageId::HTML)
+        );
         assert_eq!(LanguageId::from_path(path(&["README.md"])), None);
     }
 
@@ -585,6 +631,7 @@ mod tests {
             (LanguageId::TSX, "tsx"),
             (LanguageId::C, "c"),
             (LanguageId::CPP, "cpp"),
+            (LanguageId::HTML, "html"),
         ] {
             assert_eq!(registry.def(id).map(LanguageDef::name), Some(name));
         }
@@ -631,12 +678,19 @@ mod tests {
         assert!(is_import_kind("preproc_include", "c"));
         assert!(is_import_kind("using_declaration", "cpp"));
         assert!(is_import_kind("import_declaration", "go"));
+        assert!(is_skip_kind("doctype", "html"));
     }
 
     #[test]
     fn file_roots_are_not_container_kinds() {
         let defaults = KindOverrides::default();
-        for root in ["source_file", "program", "module", "translation_unit"] {
+        for root in [
+            "source_file",
+            "program",
+            "module",
+            "translation_unit",
+            "document",
+        ] {
             assert!(!is_container_kind(root, &defaults), "{root}");
         }
         assert!(is_container_kind("block", &defaults));
@@ -716,6 +770,29 @@ int compute(int n) {
 }  // namespace sample
 "#;
         assert!(parses(LanguageId::CPP, source));
+    }
+
+    #[test]
+    fn html_corpus_parses() {
+        let source = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Sample &amp; Page</title>
+    <style>body { margin: 0; }</style>
+</head>
+<body>
+    <!-- main section -->
+    <section class="card" data-id="primary">
+        <h2>Hello World</h2>
+        <p>Welcome to the sample page.</p>
+        <input type="text" name="query" disabled />
+    </section>
+    <script type="module">console.log("ready");</script>
+</body>
+</html>
+"#;
+        assert!(parses(LanguageId::HTML, source));
     }
 
     #[test]

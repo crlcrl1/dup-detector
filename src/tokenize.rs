@@ -143,7 +143,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::language::{is_container_kind, is_import_kind, is_unit_kind};
+    use crate::language::{is_container_kind, is_skip_kind, is_unit_kind};
     use crate::model::TokenKind;
 
     fn texts<'a>(source: &'a str, tokens: &[Token]) -> Vec<&'a str> {
@@ -256,6 +256,35 @@ mod tests {
 
         let only_uses = "use std::fs::File;\nuse std::io::Read;\n";
         assert!(tokenize(only_uses, LanguageId::RUST).unwrap().is_empty());
+
+        let html = "<!DOCTYPE html>\n<!-- header -->\n<section class=\"card\"><p>Hi &amp; bye</p><script>console.log(1);</script></section>\n";
+        let html_tokens = tokenize(html, LanguageId::HTML).unwrap();
+        let html_texts = texts(html, &html_tokens);
+        assert_eq!(html_texts[0], "<");
+        assert_eq!(html_texts[1], "section");
+        assert!(html_tokens[0].unit_start());
+        assert!(!html_tokens[0].container_start());
+        assert!(
+            !html_texts
+                .iter()
+                .any(|t| t.contains("DOCTYPE") || t.contains("header"))
+        );
+        let by_text: HashMap<&str, u8> = html_texts
+            .iter()
+            .zip(html_tokens.iter())
+            .map(|(t, tok)| (*t, tok.kind))
+            .collect();
+        assert_eq!(by_text["section"], TokenKind::Fixed.as_u8());
+        assert_eq!(by_text["class"], TokenKind::Fixed.as_u8());
+        assert_eq!(by_text["console.log(1);"], TokenKind::Fixed.as_u8());
+        assert_eq!(by_text["card"], TokenKind::Literal.as_u8());
+        assert_eq!(by_text["Hi"], TokenKind::Literal.as_u8());
+        assert_eq!(by_text["&amp;"], TokenKind::Literal.as_u8());
+        assert!(
+            tokenize("<!DOCTYPE html>\n<!-- only comment -->\n", LanguageId::HTML)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn reference_collect(
@@ -268,7 +297,7 @@ mod tests {
         if node.is_extra()
             || node.is_missing()
             || node.is_error()
-            || is_import_kind(node.kind(), language)
+            || is_skip_kind(node.kind(), language)
         {
             return;
         }
@@ -385,6 +414,10 @@ mod tests {
             (
                 LanguageId::C,
                 "#include <stdio.h>\nstruct S { int f; };\nint main(void) { struct S s = {0}; return s.f; }\n",
+            ),
+            (
+                LanguageId::HTML,
+                "<!DOCTYPE html>\n<!-- note -->\n<section class=\"card\"><p>Hello &amp; world</p><script>x = 1;</script></section>\n",
             ),
         ];
         for (language, source) in samples {

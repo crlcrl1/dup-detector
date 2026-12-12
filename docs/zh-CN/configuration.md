@@ -24,7 +24,7 @@ max_bucket = 32          # 更大的种子桶按更长跨度细分；通用窗�
 seed_window = 8          # 种子窗口的 token 长度
 max_groups = 100         # 省略或注释掉表示不限制
 parameterize_literals = true
-languages = ["rust", "python", "javascript", "typescript", "tsx", "c", "cpp"]
+languages = ["rust", "python", "javascript", "typescript", "tsx", "c", "cpp", "html"]
 no_ignore = false         # 同时扫描被 .gitignore/.ignore 排除的文件
 include_hidden = false    # 同时扫描 .github 等点目录（默认关闭）
 max_file_bytes = 2097152   # 超过 2 MiB 的文件跳过
@@ -59,7 +59,7 @@ Windows 为 `%LOCALAPPDATA%\dup-detector\<哈希>`——从而保持项目目录
 
 ## 语法插件
 
-除了内置语言（rust、python、javascript、typescript、tsx、c、cpp）之外，任何
+除了内置语言（rust、python、javascript、typescript、tsx、c、cpp、html）之外，任何
 tree-sitter 语法都可以在运行时以插件方式接入，无需重新编译。最快的方式是一条
 命令：
 

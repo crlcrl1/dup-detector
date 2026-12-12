@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<!-- user profile card -->
+<section class="user-card" data-entity="user">
+    <header class="card-header">
+        <h2>Account Settings</h2>
+        <span class="status">Active</span>
+    </header>
+    <form class="card-form" action="/users/save" method="post">
+        <label for="contact-email">Email Address</label>
+        <input id="contact-email" name="contact-email" type="email" />
+        <button class="primary" type="submit">Save Profile</button>
+    </form>
+</section>

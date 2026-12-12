@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::encode;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::language::LanguageId;
 use crate::model::{CloneGroup, CloneType, Occurrence, SourceFile, SpanMeta, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1648,6 +1649,9 @@ fn meets_min_lines(file: &SourceFile, occ: &Occurrence, min_lines: usize) -> boo
 fn is_boilerplate(files: &[&SourceFile], occurrences: &[Occurrence]) -> bool {
     occurrences.iter().all(|occ| {
         let file = files[occ.file as usize];
+        if file.language == LanguageId::HTML {
+            return false;
+        }
         !file.tokens[occ.start as usize..occ.end as usize]
             .iter()
             .any(|token| {
@@ -1712,7 +1716,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::language::LanguageId;
     use crate::tokenize::tokenize;
 
     const FN: &str = r#"
@@ -2514,6 +2517,178 @@ fn parameterized2(previous: u32, start: usize, index: usize, tag: u64) -> u64 {
             ..fine_config()
         };
         assert_eq!(detect(&[&a, &b], &cfg).len(), 1);
+    }
+
+    #[test]
+    fn html_elements_without_attributes_are_detected() {
+        let a = file_with(
+            "a.html",
+            r#"<article>
+    <header>
+        <h2>Release Notes</h2>
+        <p>Summary of changes</p>
+    </header>
+    <ul>
+        <li>First item</li>
+        <li>Second item</li>
+    </ul>
+</article>
+"#,
+            LanguageId::HTML,
+        );
+        let b = file_with(
+            "b.html",
+            r#"<article>
+    <header>
+        <h2>Migration Guide</h2>
+        <p>Overview of steps</p>
+    </header>
+    <ul>
+        <li>Step one</li>
+        <li>Step two</li>
+    </ul>
+</article>
+"#,
+            LanguageId::HTML,
+        );
+        let groups = detect(&[&a, &b], &Config::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].clone_type, CloneType::Type2);
+        assert_eq!(
+            occurrence_lines(&groups[0], &[&a, &b]),
+            vec![(1, 10), (1, 10)]
+        );
+    }
+
+    #[test]
+    fn html_different_tags_are_not_clones() {
+        let a = file_with(
+            "a.html",
+            r#"<form action="/login" method="post">
+    <fieldset name="credentials">
+        <legend>Sign In</legend>
+        <label for="email">Email</label>
+        <input id="email" type="email" />
+        <button type="submit">Continue</button>
+    </fieldset>
+</form>
+"#,
+            LanguageId::HTML,
+        );
+        let b = file_with(
+            "b.html",
+            r#"<nav class="primary" role="navigation">
+    <div data-group="links">
+        <h2>Explore</h2>
+        <a href="/docs">Docs</a>
+        <img src="/logo.png" alt="Logo" />
+        <span class="badge">New</span>
+    </div>
+</nav>
+"#,
+            LanguageId::HTML,
+        );
+        assert!(detect(&[&a, &b], &config()).is_empty());
+    }
+
+    #[test]
+    fn html_script_blocks_require_matching_raw_text() {
+        let a = file_with(
+            "a.html",
+            r##"<script type="module" defer>
+    const total = items.reduce((acc, item) => acc + item.price, 0);
+    const tax = total * 0.1;
+    const grand = total + tax;
+    document.querySelector("#total").textContent = String(grand);
+    window.dispatchEvent(new CustomEvent("ready"));
+</script>
+"##,
+            LanguageId::HTML,
+        );
+        let b = file_with(
+            "b.html",
+            r##"<script type="module" defer>
+    const names = users.map((user) => user.name.trim());
+    const unique = new Set(names);
+    const list = Array.from(unique).sort();
+    document.querySelector("#users").textContent = list.join(", ");
+    console.info("loaded", list.length);
+</script>
+"##,
+            LanguageId::HTML,
+        );
+        assert!(detect(&[&a, &b], &config()).is_empty());
+
+        let c = file_with("c.html", a.text.as_str(), LanguageId::HTML);
+        let groups = detect(&[&a, &c], &config());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].clone_type, CloneType::Type1);
+    }
+
+    #[test]
+    fn html_doctype_and_literal_parameterization() {
+        let a = file_with(
+            "a.html",
+            r#"<!DOCTYPE html>
+<!-- user panel -->
+<section class="user-card" data-id="alice">
+    <header class="card-header">
+        <h2>Alice</h2>
+        <span class="role">Admin</span>
+    </header>
+    <p>Account summary</p>
+    <a class="btn" href="/users/alice">Edit</a>
+</section>
+"#,
+            LanguageId::HTML,
+        );
+        let b = file_with(
+            "b.html",
+            r#"<!DOCTYPE html>
+<!-- product panel -->
+<section class="product-card" data-id="widget">
+    <header class="card-header">
+        <h2>Widget</h2>
+        <span class="role">Hardware</span>
+    </header>
+    <p>Catalog summary</p>
+    <a class="btn" href="/products/widget">View</a>
+</section>
+"#,
+            LanguageId::HTML,
+        );
+        let c = file_with(
+            "c.html",
+            r#"<!DOCTYPE html>
+<section class="user-card" data-id="alice">
+  <!-- reformatted copy -->
+  <header class="card-header">
+    <h2>Alice</h2>
+    <span class="role">Admin</span>
+  </header>
+  <p>Account summary</p>
+  <a class="btn" href="/users/alice">Edit</a>
+</section>
+"#,
+            LanguageId::HTML,
+        );
+        let groups = detect(&[&a, &b], &Config::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].clone_type, CloneType::Type2);
+        assert_eq!(
+            occurrence_lines(&groups[0], &[&a, &b]),
+            vec![(3, 10), (3, 10)]
+        );
+
+        let strict = Config {
+            parameterize_literals: false,
+            ..Config::default()
+        };
+        assert!(detect(&[&a, &b], &strict).is_empty());
+
+        let exact_groups = detect(&[&a, &c], &strict);
+        assert_eq!(exact_groups.len(), 1);
+        assert_eq!(exact_groups[0].clone_type, CloneType::Type1);
     }
 
     #[test]

@@ -16,6 +16,7 @@ const documentSelector = [
   { scheme: "file", language: "typescriptreact" },
   { scheme: "file", language: "c" },
   { scheme: "file", language: "cpp" },
+  { scheme: "file", language: "html" },
 ];
 
 export function activate(context: vscode.ExtensionContext): void {
