@@ -29,7 +29,7 @@ Then either:
 
   ```sh
   npm run package
-  code --install-extension dup-detector-0.1.2.vsix
+  code --install-extension dup-detector-0.1.3.vsix
   ```
 
 ## Settings

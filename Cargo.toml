@@ -1,8 +1,12 @@
 [package]
 name = "dup-detector"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "Apache-2.0"
+
+[[bench]]
+harness = false
+name = "hot_paths"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -17,9 +21,9 @@ mimalloc = "0.1.52"
 percent-encoding = "2.3.2"
 rayon = "1.12.0"
 rmcp = { version = "3.9.0", features = ["transport-io"] }
+schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-schemars = "1.2.3"
 thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["full"] }
 toml = "1.2.1"
@@ -28,24 +32,19 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tree-sitter = "0.27.2"
 tree-sitter-c = "0.24.2"
-tree-sitter-language = "0.1.9"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-html = "0.23.2"
 tree-sitter-javascript = "0.25.0"
+tree-sitter-language = "0.1.9"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
-[profile.release]
-lto = "fat"
-codegen-units = 1
-
 [dev-dependencies]
 criterion = "0.8.2"
 tree-sitter-go = "0.25"
 
-[[bench]]
-name = "hot_paths"
-harness = false
-
+[profile.release]
+lto = "fat"
+codegen-units = 1

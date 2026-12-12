@@ -1,6 +1,6 @@
 id = "dup-detector-lsp"
 name = "dup-detector-lsp"
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
 description = "Show duplicated code as diagnostics and jump between clone occurrences."
 authors = ["crlcrl1 <crl18039102576@126.com>"]
