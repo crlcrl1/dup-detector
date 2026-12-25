@@ -19,30 +19,34 @@ dup-detector mcp
 }
 ```
 
-服务器按工作区根目录维护内存索引，并依据文件 mtime/大小进行增量刷新。每个根目录的
-`dup-detector.toml` 与用户级配置合并后提供其配置，缺失时回退到服务器启动目录的配置。
-`scope` 只允许传启动目录及其子目录，工作目录之外的路径会被拒绝，且不会在工作目录之外
-创建任何缓存或索引目录。解析后的 token 流还会被缓存，每个源文件一个条目、条目名为其
-相对启动目录路径的哈希（通过 mtime、大小和文本哈希校验），因此新进程只需重新解析发生变化
-的文件，且只重写变化的条目；不同 scope 索引同一工作区时会复用同一份条目，不会重复存储。
-缓存始终放在启动目录下——默认为 `.dup-detector/`；设置
-`cache_location = "user-cache"` 可将其改放到平台用户缓存目录（见[配置文件](configuration.md)）。
-可用 `reindex` 清空缓存。若保留默认位置且不希望它被纳入版本控制，请将 `.dup-detector/`
-加入 `.gitignore`。所有日志都写入 stderr，以保持 stdio 协议干净。
+服务器按 `(workspace, scope)` 维护受内存预算与空闲 TTL 约束的内存索引（空闲后自动
+回收，避免后台常驻占用大量内存），并依据文件 mtime/大小进行增量刷新。所有工具都**必须**
+传入 `workspace` 参数，且必须为当前 agent 工作目录的绝对路径，**不能传子目录**；`$HOME`、
+`/` 及系统/daemon 目录会被拒绝作为 `workspace`，且对 `$HOME`、`/`、隐藏点目录及系统/daemon
+目录永不创建任何缓存文件。每次查询会从 `scope`/`workspace` 向上查找 `dup-detector.toml`
+并与用户级配置合并。`scope` 可选且只允许为 `workspace` 本身或其子目录（支持相对 `workspace`
+或绝对路径），越界路径会被拒绝，且不会在子目录中创建 `.dup-detector/`。解析后的 token 流
+按相对 `workspace` 路径的哈希缓存到 `workspace` 下（通过 mtime、大小和文本哈希校验），
+不同 `scope` 扫描同一工作区时复用同一份缓存条目。缓存始终锚定在 `workspace`——默认为
+`<workspace>/.dup-detector/`；设置 `cache_location = "user-cache"` 可改放到平台用户缓存目录
+（见[配置文件](configuration.md)）。可用 `reindex` 清空指定工作区的缓存。若保留默认位置且
+不希望它被纳入版本控制，请将 `.dup-detector/` 加入 `.gitignore`。所有日志都写入 stderr，
+以保持 stdio 协议干净。
 
 ## 工具
 
-| 工具                     | 用途                           | 参数                                                                                          |
-| ------------------------ | ------------------------------ | --------------------------------------------------------------------------------------------- |
-| `find_clones`            | 全项目范围的重复代码           | `scope?`、`min_lines?`、`min_occurrences?`、`max_groups?`、`types?`、`parameterize_literals?` |
-| `find_clones_in_file`    | 涉及指定文件的克隆             | `file`、`scope?`、`min_lines?`、`min_occurrences?`、`max_groups?`、`types?`、`parameterize_literals?` |
-| `find_clones_for_region` | “我正在写的这段代码是否重复？” | `file`、`start_line`、`end_line`、`scope?`、`min_lines?`、`max_groups?`、`types?`、`parameterize_literals?` |
-| `reindex`                | 丢弃全部内存索引并清空工作目录的磁盘缓存（下次扫描时重建） | —                                                                                             |
+| 工具                     | 用途                           | 参数                                                                                                       |
+| ------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `find_clones`            | 全项目范围的重复代码           | `workspace`、`scope?`、`min_lines?`、`min_occurrences?`、`max_groups?`、`types?`、`parameterize_literals?` |
+| `find_clones_in_file`    | 涉及指定文件的克隆             | `workspace`、`file`、`scope?`、`min_lines?`、`min_occurrences?`、`max_groups?`、`types?`、`parameterize_literals?` |
+| `find_clones_for_region` | “我正在写的这段代码是否重复？” | `workspace`、`file`、`start_line`、`end_line`、`scope?`、`min_lines?`、`max_groups?`、`types?`、`parameterize_literals?` |
+| `reindex`                | 丢弃指定 `workspace` 的全部内存索引并清空其磁盘缓存（下次扫描时重建） | `workspace` |
 
-- `scope` 默认为当前工作目录；只允许传工作目录本身或其子目录。
+- `workspace` 为**必填参数**，必须是当前 agent 工作目录的绝对路径，不能是子目录。
+- `scope` 默认为 `workspace`；可传相对 `workspace` 的路径或绝对路径，且必须位于 `workspace` 内。
 - `types` 接受 `"type-1"`、`"type-2"`。
 - `parameterize_literals` 默认为 `true`；传 `false` 可要求字面量精确匹配。
-- `find_clones_for_region` 的 `min_lines` 默认为 `min(config.min_lines, 查询区间的行数)`；若文件尚未被索引，则即时解析。`file` 必须解析到 `scope` 内的路径，通过 `..` 等逃逸的路径会被拒绝。
+- `find_clones_for_region` 的 `min_lines` 默认为 `min(config.min_lines, 查询区间的行数)`；若文件尚未被索引，则即时解析。`file` 可相对 `scope` 或 `workspace`（或绝对路径），且必须解析到 `scope` 内，通过 `..` 等逃逸的路径会被拒绝。
 
 ## 响应结构
 
@@ -83,6 +87,9 @@ dup-detector：
   扫描项目。
 - 准备抽取公共函数/模块前，用 `find_clones` 找出全部相同或近似的实现位置。
 - 大批量改动后结果疑似过期时，先调用 `reindex`。
+
+每次调用都必须把当前工作目录（工作区根目录，不能是子目录）传给 `workspace`；
+需要缩小扫描范围到子目录时传 `scope`，缓存仍保留在 `workspace` 下。
 
 响应只包含路径与行号范围（不含源码片段），需要源码时请自行打开文件。
 ```

@@ -402,7 +402,7 @@ mod tests {
             std::env::temp_dir().join(format!("dup-detector-config-{name}-{}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
-        dir
+        dunce::canonicalize(&dir).unwrap_or(dir)
     }
 
     #[test]

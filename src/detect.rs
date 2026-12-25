@@ -489,7 +489,7 @@ fn detect_with_seeds(
         matches.extend(list);
     }
     let extend_ms = started.elapsed().as_millis();
-    let groups = cluster(files, matches, unit_groups, config);
+    let groups = cluster(files, matches, unit_groups, config, cache_signatures);
     let cluster_ms = started.elapsed().as_millis() - extend_ms;
     tracing::debug!(
         seed_ms,
@@ -954,6 +954,7 @@ fn cluster(
     matches: Vec<(Occurrence, Occurrence)>,
     unit_groups: Vec<Vec<Occurrence>>,
     config: &Config,
+    cache_meta: bool,
 ) -> Vec<CloneGroup> {
     if matches.is_empty() && unit_groups.is_empty() {
         return Vec::new();
@@ -978,7 +979,11 @@ fn cluster(
         for occ in [a, b] {
             metas.entry(occ.file).or_insert_with(|| {
                 let file = files[occ.file as usize];
-                file.cached_span_meta(|| compute_span_meta(file)).clone()
+                if cache_meta {
+                    file.cached_span_meta(|| compute_span_meta(file)).clone()
+                } else {
+                    Arc::new(compute_span_meta(file))
+                }
             });
         }
     }
@@ -2049,7 +2054,7 @@ fn parameterized2(previous: u32, start: usize, index: usize, tag: u64) -> u64 {
             (occ(0, 0, 5), occ(0, 5, 10)),
             (occ(0, 0, 5), occ(0, 10, 17)),
         ];
-        let groups = cluster(&files, matches, Vec::new(), &cfg);
+        let groups = cluster(&files, matches, Vec::new(), &cfg, true);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].occurrences.len(), 2);
         assert_eq!(groups[0].token_count, 5);

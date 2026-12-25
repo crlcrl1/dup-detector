@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use ignore::{WalkBuilder, WalkState};
@@ -27,6 +28,8 @@ pub enum IndexError {
         root: PathBuf,
         source: ignore::Error,
     },
+    #[error("indexing cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,7 +83,7 @@ impl SourceIndex {
     pub fn build(root: impl AsRef<Path>, config: &Config) -> Result<Self, IndexError> {
         let root = canonicalize_root(root)?;
         let cache_dir = cache::dir_for(&root, config.cache_location);
-        Self::build_at(root, config, cache_dir, None)
+        Self::build_at(root, config, cache_dir, None, None)
     }
 
     pub fn build_with_cache(
@@ -89,7 +92,7 @@ impl SourceIndex {
         cache_dir: Option<&Path>,
     ) -> Result<Self, IndexError> {
         let root = canonicalize_root(root)?;
-        Self::build_at(root, config, cache_dir.map(Path::to_path_buf), None)
+        Self::build_at(root, config, cache_dir.map(Path::to_path_buf), None, None)
     }
 
     /// Like [`SourceIndex::build_with_cache`], but cache entries are keyed by
@@ -101,6 +104,16 @@ impl SourceIndex {
         cache_dir: Option<&Path>,
         cache_base: impl AsRef<Path>,
     ) -> Result<Self, IndexError> {
+        Self::build_with_cache_base_cancellable(root, config, cache_dir, cache_base, None)
+    }
+
+    pub(crate) fn build_with_cache_base_cancellable(
+        root: impl AsRef<Path>,
+        config: &Config,
+        cache_dir: Option<&Path>,
+        cache_base: impl AsRef<Path>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self, IndexError> {
         let root = canonicalize_root(root)?;
         let cache_base = cache_base.as_ref().to_path_buf();
         Self::build_at(
@@ -108,6 +121,7 @@ impl SourceIndex {
             config,
             cache_dir.map(Path::to_path_buf),
             Some(cache_base),
+            cancelled,
         )
     }
 
@@ -116,11 +130,22 @@ impl SourceIndex {
         config: &Config,
         cache_dir: Option<PathBuf>,
         cache_base: Option<PathBuf>,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Self, IndexError> {
+        let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if is_cancelled() {
+            return Err(IndexError::Cancelled);
+        }
         let started = std::time::Instant::now();
         let max_file_bytes = config.max_file_bytes;
         let cache_base = cache_base.unwrap_or_else(|| root.clone());
-        let found = discover(&root, config)?;
+        let cache_dir = (!cache::is_cache_prohibited(&cache_base))
+            .then_some(cache_dir)
+            .flatten();
+        let found = discover(&root, config, cancelled)?;
+        if is_cancelled() {
+            return Err(IndexError::Cancelled);
+        }
         let live: Option<HashSet<String>> =
             (cache_dir.is_some() && root == cache_base).then(|| {
                 found
@@ -133,6 +158,9 @@ impl SourceIndex {
         let mut slots: Vec<Option<SourceFile>> = paths
             .par_iter()
             .map(|(path, language, meta)| {
+                if is_cancelled() {
+                    return None;
+                }
                 let dir = cache_dir.as_deref()?;
                 file_from_cache(
                     dir,
@@ -144,6 +172,9 @@ impl SourceIndex {
                 )
             })
             .collect();
+        if is_cancelled() {
+            return Err(IndexError::Cancelled);
+        }
         let load_ms = started.elapsed().as_millis() - discover_ms;
         let mut misses: Vec<usize> = Vec::new();
         for (index, slot) in slots.iter().enumerate() {
@@ -156,9 +187,13 @@ impl SourceIndex {
         let parsed: Vec<Option<SourceFile>> = misses
             .par_iter()
             .map(|&index| {
+                if is_cancelled() {
+                    return None;
+                }
                 let (path, language) = (&paths[index].0, paths[index].1);
                 let parsed = parse_file(path, language, max_file_bytes)?;
-                if let Some(dir) = &cache_dir
+                if !is_cancelled()
+                    && let Some(dir) = &cache_dir
                     && let Err(error) = cache::store_entry(dir, &cache_base, &parsed)
                 {
                     tracing::debug!(error = %error, "cannot write cache entry");
@@ -166,6 +201,9 @@ impl SourceIndex {
                 Some(parsed)
             })
             .collect();
+        if is_cancelled() {
+            return Err(IndexError::Cancelled);
+        }
         for (slot, file) in misses.into_iter().zip(parsed) {
             slots[slot] = file;
         }
@@ -248,7 +286,7 @@ impl SourceIndex {
     }
 
     pub fn refresh(&mut self) -> Vec<PathBuf> {
-        let paths = match discover(&self.root, &self.config) {
+        let paths = match discover(&self.root, &self.config, None) {
             Ok(found) => enabled(found, &self.config),
             Err(e) => {
                 tracing::warn!(error = %e, "refresh: file discovery failed");
@@ -385,6 +423,10 @@ impl SourceIndex {
         &self.root
     }
 
+    pub fn cache_base(&self) -> &Path {
+        &self.cache_base
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -399,6 +441,10 @@ impl SourceIndex {
 
     pub fn stats(&self) -> BuildStats {
         self.stats
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.files.iter().map(SourceFile::estimated_bytes).sum()
     }
 
     pub fn find_clones(&self, config: &Config) -> Vec<CloneGroup> {
@@ -552,7 +598,11 @@ fn mapped_text(_path: &Path, _expected_size: u64) -> Option<crate::model::Text> 
 
 type Discovered = (PathBuf, LanguageId, Option<fs::Metadata>);
 
-fn discover(root: &Path, config: &Config) -> Result<Vec<Discovered>, IndexError> {
+fn discover(
+    root: &Path,
+    config: &Config,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<Discovered>, IndexError> {
     // An inaccessible root must be an error, not an empty scan.
     if let Err(source) = fs::metadata(root) {
         return Err(IndexError::Io {
@@ -577,32 +627,40 @@ fn discover(root: &Path, config: &Config) -> Result<Vec<Discovered>, IndexError>
     let paths = Mutex::new(Vec::new());
     let failures = Mutex::new(0usize);
     builder.build_parallel().run(|| {
-        Box::new(|entry| match entry {
-            Ok(entry) => {
-                if entry.file_type().is_some_and(|ft| ft.is_file())
-                    && let Some(language) = LanguageId::from_path(entry.path())
-                {
-                    let metadata = config
-                        .language_enabled(language)
-                        .then(|| entry.metadata().ok())
-                        .flatten();
-                    if let Ok(mut paths) = paths.lock() {
-                        paths.push((entry.into_path(), language, metadata));
-                    }
-                }
-                WalkState::Continue
+        Box::new(|entry| {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return WalkState::Quit;
             }
-            Err(error) => {
-                // A single unreadable entry (permissions, deletion races during
-                // a parallel build) must not abort the whole scan.
-                if let Ok(mut failures) = failures.lock() {
-                    *failures += 1;
+            match entry {
+                Ok(entry) => {
+                    if entry.file_type().is_some_and(|ft| ft.is_file())
+                        && let Some(language) = LanguageId::from_path(entry.path())
+                    {
+                        let metadata = config
+                            .language_enabled(language)
+                            .then(|| entry.metadata().ok())
+                            .flatten();
+                        if let Ok(mut paths) = paths.lock() {
+                            paths.push((entry.into_path(), language, metadata));
+                        }
+                    }
+                    WalkState::Continue
                 }
-                tracing::debug!(error = %error, "skipping unreadable entry");
-                WalkState::Continue
+                Err(error) => {
+                    // A single unreadable entry (permissions, deletion races during
+                    // a parallel build) must not abort the whole scan.
+                    if let Ok(mut failures) = failures.lock() {
+                        *failures += 1;
+                    }
+                    tracing::debug!(error = %error, "skipping unreadable entry");
+                    WalkState::Continue
+                }
             }
         })
     });
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(IndexError::Cancelled);
+    }
     let failures = failures.into_inner().unwrap_or_default();
     if failures > 0 {
         tracing::warn!(
@@ -700,7 +758,7 @@ mod tests {
             std::env::temp_dir().join(format!("dup-detector-test-{name}-{}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
-        dir
+        dunce::canonicalize(&dir).unwrap_or(dir)
     }
 
     fn entry_count(dir: &Path) -> usize {
@@ -1231,5 +1289,56 @@ mod tests {
         assert_eq!(snapshot(&warm), results[0]);
         fs::remove_dir_all(&dir).ok();
         fs::remove_dir_all(&cache_dir).ok();
+    }
+
+    #[test]
+    fn hidden_root_creates_no_cache_files() {
+        let parent = temp_dir("hidden-cache-guard");
+        let hidden = parent.join(".hidden-project");
+        let explicit_cache = parent.join("explicit-cache");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+
+        let project_cfg = Config::default();
+        let index = SourceIndex::build(&hidden, &project_cfg).unwrap();
+        assert_eq!(index.files().len(), 1);
+        assert!(!hidden.join(cache::CACHE_DIR).exists());
+
+        let user_cfg = Config {
+            cache_location: CacheLocation::UserCache,
+            ..Config::default()
+        };
+        let index = SourceIndex::build(&hidden, &user_cfg).unwrap();
+        assert_eq!(index.files().len(), 1);
+        let canonical = dunce::canonicalize(&hidden).unwrap();
+        if let Some(user_dir) = cache::user_cache_dir(&canonical) {
+            assert!(!user_dir.exists());
+        }
+
+        let index =
+            SourceIndex::build_with_cache(&hidden, &project_cfg, Some(&explicit_cache)).unwrap();
+        assert_eq!(index.files().len(), 1);
+        assert!(!explicit_cache.exists());
+
+        fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn cancellable_build_aborts_without_caching() {
+        let dir = temp_dir("cancel-build");
+        let cache_dir = temp_dir("cancel-build-cache");
+        fs::remove_dir_all(&cache_dir).ok();
+        fs::write(dir.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+        let cancelled = AtomicBool::new(true);
+        let result = SourceIndex::build_with_cache_base_cancellable(
+            &dir,
+            &Config::default(),
+            Some(&cache_dir),
+            &dir,
+            Some(&cancelled),
+        );
+        assert!(matches!(result, Err(IndexError::Cancelled)));
+        assert!(!cache_dir.exists());
+        fs::remove_dir_all(&dir).ok();
     }
 }

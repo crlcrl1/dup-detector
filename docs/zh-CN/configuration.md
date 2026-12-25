@@ -9,7 +9,7 @@
   下为 `~/Library/Application Support/dup-detector/dup-detector.toml`，Windows 下为
   `%APPDATA%\dup-detector\dup-detector.toml`。对该机器上的所有项目生效。
 - **项目级**：在项目根目录放置 `dup-detector.toml`。启动时从被扫描路径向上查找
-  该文件（`scan`），MCP 服务器则从其工作目录以及每个 `scope` 根目录向上查找，因此扫描
+  该文件（`scan`），MCP 服务器则从每次请求的 `scope`/`workspace` 根目录向上查找，因此扫描
   子目录时也能找到项目配置。
 
 项目级文件中出现的键优先；其余键回退到用户级文件，最后回退到内置默认值。`mcp` 与
@@ -52,8 +52,9 @@ cache_location = "project" # "project"（根目录下 .dup-detector/）或 "user
 `~/.cache/dup-detector/<根路径哈希>`，macOS 为 `~/Library/Caches/dup-detector/<哈希>`，
 Windows 为 `%LOCALAPPDATA%\dup-detector\<哈希>`——从而保持项目目录干净。`reindex`
 工具会同时清空两个位置，切换该设置后不会残留旧条目。该键通常写在用户级文件中，但
-项目级取值会覆盖它。对 MCP 服务器而言，项目根固定为服务器的启动目录：`scope`
-参数不影响缓存位置；`scan` CLI 和 LSP 服务器仍按扫描目录/工作区根目录存放。
+项目级取值会覆盖它。对 MCP 服务器而言，缓存根始终是请求传入的 `workspace`：`scope`
+参数不影响缓存位置；`scan` CLI 和 LSP 服务器仍按扫描目录/工作区根目录存放。对
+`$HOME`、`/`、隐藏点目录以及系统/daemon 目录永不创建磁盘缓存。
 缓存条目还记录了语法指纹（kind 名称、ABI 版本、插件 kind 覆盖表），因此升级
 语法或修改插件 manifest 后，即使源文件本身没变，旧 token 缓存也会自动失效重解析。
 

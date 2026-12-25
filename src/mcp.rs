@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::schemars::JsonSchema;
@@ -20,21 +20,69 @@ pub struct CloneServer {
     state: Arc<ServerState>,
 }
 
-const MAX_CACHED_INDEXES: usize = 8;
+const MAX_CACHED_INDEXES: usize = 4;
+const MAX_CACHED_INDEX_BYTES: usize = 512 * 1024 * 1024;
+const IDLE_INDEX_TTL: Duration = Duration::from_secs(5 * 60);
+const REAPER_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct IndexKey {
+    workspace: PathBuf,
+    scope: PathBuf,
+}
 
 struct CachedIndex {
     index: Arc<RwLock<SourceIndex>>,
     config_sources: Vec<(PathBuf, Option<SystemTime>)>,
+    bytes: usize,
     last_used: Instant,
 }
 
 struct ServerState {
     default_config: Config,
     user_config: Option<PathBuf>,
-    /// Canonicalized startup directory; scopes must stay inside it and the
-    /// on-disk cache lives at its `.dup-detector/` regardless of scope.
-    workspace_root: PathBuf,
-    indexes: Mutex<HashMap<PathBuf, CachedIndex>>,
+    max_cached_indexes: usize,
+    max_cached_bytes: usize,
+    idle_ttl: Duration,
+    on_reclaim: Option<fn()>,
+    indexes: Mutex<HashMap<IndexKey, CachedIndex>>,
+    build_locks: Mutex<HashMap<IndexKey, Weak<Mutex<()>>>>,
+}
+
+fn reclaim_memory(state: &ServerState) {
+    if let Some(reclaim) = state.on_reclaim {
+        reclaim();
+    }
+}
+
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                flag: flag.clone(),
+                armed: true,
+            },
+            flag,
+        )
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn load_config(state: &ServerState, root: &Path) -> Result<Config, String> {
@@ -47,130 +95,412 @@ fn config_stamps(state: &ServerState, root: &Path) -> Vec<(PathBuf, Option<Syste
     Config::source_stamps_layered(root, state.user_config.as_deref())
 }
 
-/// Rebuilds the index when a config file (user-level or project-level) appears,
-/// disappears, or changes, so a long-running server picks up config edits.
-fn reload_config(state: &ServerState, root: &Path, cached: &mut CachedIndex) -> Result<(), String> {
-    let sources = config_stamps(state, root);
-    if sources == cached.config_sources {
-        return Ok(());
-    }
-    let config = load_config(state, root)?;
-    let mut index = cached
-        .index
-        .write()
-        .map_err(|_| "index lock poisoned".to_string())?;
-    *index = build_index(state, root, &config)?;
-    drop(index);
-    cached.config_sources = sources;
-    tracing::info!(root = %root.display(), "configuration reloaded");
-    Ok(())
-}
-
-/// Builds the index for `root`, keeping the on-disk cache at the workspace
-/// root — keyed by workspace-relative paths — so scopes never create their own
-/// `.dup-detector/` directories and share one cache entry per file.
-fn build_index(state: &ServerState, root: &Path, config: &Config) -> Result<SourceIndex, String> {
-    if root != state.workspace_root {
-        // Versions that cached inside the scope directory left a stray
-        // `.dup-detector/` there; remove it once.
-        let _ = cache::clear(&cache::dir_in(root));
-    }
-    let cache_dir = cache::dir_for(&state.workspace_root, config.cache_location);
-    SourceIndex::build_with_cache_base(root, config, cache_dir.as_deref(), &state.workspace_root)
-        .map_err(|e| format!("failed to index: {e}"))
-}
-
-fn evict_least_recently_used(indexes: &mut HashMap<PathBuf, CachedIndex>) {
-    let oldest = indexes
-        .iter()
-        .min_by_key(|(_, cached)| cached.last_used)
-        .map(|(path, _)| path.clone());
-    if let Some(path) = oldest {
-        indexes.remove(&path);
-    }
-}
-
-fn run_with_index<T, F>(state: &ServerState, scope: &str, f: F) -> Result<T, String>
-where
-    F: FnOnce(&SourceIndex, &Config) -> T,
-{
-    let root =
-        dunce::canonicalize(scope).map_err(|e| format!("cannot resolve scope `{scope}`: {e}"))?;
-    if !root.starts_with(&state.workspace_root) {
+fn resolve_workspace(workspace: &str) -> Result<PathBuf, String> {
+    let path = Path::new(workspace);
+    if !path.is_absolute() {
         return Err(format!(
-            "scope `{}` is outside the working directory `{}`; only the working directory and its subdirectories can be scanned",
-            root.display(),
-            state.workspace_root.display()
+            "workspace `{workspace}` must be an absolute path to the agent's current working directory, not a relative path"
         ));
     }
-    let holder = {
+    let root = dunce::canonicalize(path)
+        .map_err(|e| format!("cannot resolve workspace `{workspace}`: {e}"))?;
+    if !root.is_dir() {
+        return Err(format!("workspace `{}` is not a directory", root.display()));
+    }
+    if cache::is_workspace_prohibited(&root) {
+        return Err(format!(
+            "workspace `{}` is not allowed: pass the agent's project working directory instead of `$HOME`, `/`, or a system/daemon directory",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn resolve_scope(workspace: &Path, scope: Option<&str>) -> Result<PathBuf, String> {
+    let Some(scope) = scope else {
+        return Ok(workspace.to_path_buf());
+    };
+    let path = Path::new(scope);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    let root = dunce::canonicalize(&candidate)
+        .map_err(|e| format!("cannot resolve scope `{scope}`: {e}"))?;
+    if !root.is_dir() {
+        return Err(format!("scope `{}` is not a directory", root.display()));
+    }
+    if !root.starts_with(workspace) {
+        return Err(format!(
+            "scope `{}` is outside workspace `{}`; only `workspace` and its subdirectories can be scanned",
+            root.display(),
+            workspace.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn build_index(
+    workspace: &Path,
+    scope: &Path,
+    config: &Config,
+    cancelled: &AtomicBool,
+) -> Result<SourceIndex, String> {
+    let cache_dir = cache::dir_for(workspace, config.cache_location);
+    if cache_dir.is_some() && scope != workspace {
+        let _ = cache::clear(&cache::dir_in(scope));
+    }
+    SourceIndex::build_with_cache_base_cancellable(
+        scope,
+        config,
+        cache_dir.as_deref(),
+        workspace,
+        Some(cancelled),
+    )
+    .map_err(|e| format!("failed to index: {e}"))
+}
+
+fn evict_expired(
+    indexes: &mut HashMap<IndexKey, CachedIndex>,
+    idle_ttl: Duration,
+    now: Instant,
+) -> Vec<CachedIndex> {
+    let expired: Vec<IndexKey> = indexes
+        .iter()
+        .filter(|(_, cached)| now.saturating_duration_since(cached.last_used) >= idle_ttl)
+        .map(|(key, _)| key.clone())
+        .collect();
+    expired
+        .into_iter()
+        .filter_map(|key| indexes.remove(&key))
+        .collect()
+}
+
+fn evict_for_budget(
+    indexes: &mut HashMap<IndexKey, CachedIndex>,
+    max_indexes: usize,
+    max_bytes: usize,
+    keep: Option<&IndexKey>,
+) -> Vec<CachedIndex> {
+    let mut evicted = Vec::new();
+    let mut total_bytes: usize = indexes.values().map(|cached| cached.bytes).sum();
+    while (indexes.len() > max_indexes || total_bytes > max_bytes)
+        && let Some(oldest) = indexes
+            .iter()
+            .filter(|(key, _)| keep != Some(*key))
+            .min_by_key(|(_, cached)| cached.last_used)
+            .map(|(key, _)| key.clone())
+    {
+        if let Some(removed) = indexes.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(removed.bytes);
+            evicted.push(removed);
+        }
+    }
+    evicted
+}
+
+fn reap_expired_in(state: &ServerState, now: Instant) -> usize {
+    let evicted = {
+        let Ok(mut indexes) = state.indexes.lock() else {
+            return 0;
+        };
+        evict_expired(&mut indexes, state.idle_ttl, now)
+    };
+    let count = evicted.len();
+    drop(evicted);
+    if count > 0 {
+        reclaim_memory(state);
+    }
+    count
+}
+
+fn build_lock_for(state: &ServerState, key: &IndexKey) -> Result<Arc<Mutex<()>>, String> {
+    let mut locks = state
+        .build_locks
+        .lock()
+        .map_err(|_| "build lock map poisoned".to_string())?;
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    Ok(lock)
+}
+
+fn lookup_cached(
+    state: &ServerState,
+    key: &IndexKey,
+    now: Instant,
+) -> Result<Option<Arc<RwLock<SourceIndex>>>, String> {
+    let mut dropped = Vec::new();
+    let hit = {
         let mut indexes = state
             .indexes
             .lock()
             .map_err(|_| "index lock poisoned".to_string())?;
-        if indexes.len() >= MAX_CACHED_INDEXES && !indexes.contains_key(&root) {
-            evict_least_recently_used(&mut indexes);
-        }
-        match indexes.entry(root.clone()) {
-            Entry::Occupied(mut entry) => {
-                let cached = entry.get_mut();
-                cached.last_used = Instant::now();
-                reload_config(state, &root, cached)?;
-                cached.index.clone()
+        dropped.extend(evict_expired(&mut indexes, state.idle_ttl, now));
+        let stale_config = indexes
+            .get(key)
+            .is_some_and(|cached| config_stamps(state, &key.scope) != cached.config_sources);
+        if stale_config {
+            if let Some(removed) = indexes.remove(key) {
+                dropped.push(removed);
             }
-            Entry::Vacant(entry) => {
-                let config = load_config(state, &root)?;
-                let index = build_index(state, &root, &config)?;
-                let config_sources = config_stamps(state, &root);
-                entry
-                    .insert(CachedIndex {
-                        index: Arc::new(RwLock::new(index)),
-                        config_sources,
-                        last_used: Instant::now(),
-                    })
-                    .index
-                    .clone()
+            None
+        } else if let Some(cached) = indexes.get_mut(key) {
+            cached.last_used = now;
+            Some(cached.index.clone())
+        } else {
+            None
+        }
+    };
+    let dropped_any = !dropped.is_empty();
+    drop(dropped);
+    if dropped_any {
+        reclaim_memory(state);
+    }
+    Ok(hit)
+}
+
+fn update_cached_bytes(
+    state: &ServerState,
+    key: &IndexKey,
+    holder: &Arc<RwLock<SourceIndex>>,
+    bytes: usize,
+) {
+    let mut dropped = Vec::new();
+    if let Ok(mut indexes) = state.indexes.lock() {
+        let same_entry = indexes
+            .get(key)
+            .is_some_and(|cached| Arc::ptr_eq(&cached.index, holder));
+        if same_entry {
+            if bytes > state.max_cached_bytes || state.max_cached_indexes == 0 {
+                if let Some(removed) = indexes.remove(key) {
+                    dropped.push(removed);
+                }
+            } else if let Some(cached) = indexes.get_mut(key) {
+                cached.bytes = bytes;
+                cached.last_used = Instant::now();
+                dropped.extend(evict_for_budget(
+                    &mut indexes,
+                    state.max_cached_indexes,
+                    state.max_cached_bytes,
+                    Some(key),
+                ));
+            }
+        }
+    }
+    let dropped_any = !dropped.is_empty();
+    drop(dropped);
+    if dropped_any {
+        reclaim_memory(state);
+    }
+}
+
+fn run_with_index<T, F>(
+    state: &ServerState,
+    workspace: &str,
+    scope: Option<&str>,
+    cancelled: &AtomicBool,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&SourceIndex, &Config) -> T,
+{
+    let workspace = resolve_workspace(workspace)?;
+    let scope = resolve_scope(&workspace, scope)?;
+    let key = IndexKey { workspace, scope };
+    let now = Instant::now();
+
+    let (holder, from_cache, retained) = match lookup_cached(state, &key, now)? {
+        Some(holder) => (holder, true, true),
+        None => {
+            let build_lock = build_lock_for(state, &key)?;
+            let _build_guard = build_lock
+                .lock()
+                .map_err(|_| "build lock poisoned".to_string())?;
+            if let Some(holder) = lookup_cached(state, &key, Instant::now())? {
+                (holder, true, true)
+            } else {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("request cancelled".to_string());
+                }
+                let config = load_config(state, &key.scope)?;
+                let config_sources = config_stamps(state, &key.scope);
+                let index = build_index(&key.workspace, &key.scope, &config, cancelled)?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("request cancelled".to_string());
+                }
+                let bytes = index.estimated_bytes();
+                let holder = Arc::new(RwLock::new(index));
+                let retained = bytes <= state.max_cached_bytes && state.max_cached_indexes > 0;
+                if retained {
+                    let evicted = {
+                        let mut indexes = state
+                            .indexes
+                            .lock()
+                            .map_err(|_| "index lock poisoned".to_string())?;
+                        let mut evicted =
+                            evict_expired(&mut indexes, state.idle_ttl, Instant::now());
+                        indexes.insert(
+                            key.clone(),
+                            CachedIndex {
+                                index: holder.clone(),
+                                config_sources,
+                                bytes,
+                                last_used: Instant::now(),
+                            },
+                        );
+                        evicted.extend(evict_for_budget(
+                            &mut indexes,
+                            state.max_cached_indexes,
+                            state.max_cached_bytes,
+                            Some(&key),
+                        ));
+                        evicted
+                    };
+                    let evicted_any = !evicted.is_empty();
+                    drop(evicted);
+                    if evicted_any {
+                        reclaim_memory(state);
+                    }
+                }
+                (holder, false, retained)
             }
         }
     };
-    {
-        // Refresh briefly under the write lock; detection below runs
-        // under the read lock so concurrent tool calls parallelize.
+
+    if from_cache {
         let mut index = holder
             .write()
             .map_err(|_| "index lock poisoned".to_string())?;
         index.refresh();
     }
-    let index = holder
-        .read()
-        .map_err(|_| "index lock poisoned".to_string())?;
-    let config = index.config().clone();
-    Ok(f(&index, &config))
+    let (result, bytes) = {
+        let index = holder
+            .read()
+            .map_err(|_| "index lock poisoned".to_string())?;
+        let config = index.config().clone();
+        let result = f(&index, &config);
+        (result, index.estimated_bytes())
+    };
+    if retained {
+        update_cached_bytes(state, &key, &holder, bytes);
+    } else {
+        drop(holder);
+        reclaim_memory(state);
+    }
+    Ok(result)
+}
+
+fn reindex_workspace(state: &ServerState, workspace: &str) -> Result<(), String> {
+    let workspace = resolve_workspace(workspace)?;
+    let build_locks: Vec<Arc<Mutex<()>>> = {
+        let mut locks = state
+            .build_locks
+            .lock()
+            .map_err(|_| "build lock map poisoned".to_string())?;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let mut matching: Vec<(IndexKey, Arc<Mutex<()>>)> = locks
+            .iter()
+            .filter(|(key, _)| key.workspace == workspace)
+            .filter_map(|(key, weak)| Some((key.clone(), weak.upgrade()?)))
+            .collect();
+        matching.sort_by(|a, b| a.0.cmp(&b.0));
+        matching.into_iter().map(|(_, lock)| lock).collect()
+    };
+    let mut guards = Vec::with_capacity(build_locks.len());
+    for lock in &build_locks {
+        guards.push(lock.lock().map_err(|_| "build lock poisoned".to_string())?);
+    }
+    let removed: Vec<CachedIndex> = {
+        let mut indexes = state
+            .indexes
+            .lock()
+            .map_err(|_| "index lock poisoned".to_string())?;
+        let keys: Vec<IndexKey> = indexes
+            .keys()
+            .filter(|key| key.workspace == workspace)
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| indexes.remove(&key))
+            .collect()
+    };
+    let removed_any = !removed.is_empty();
+    for cached in removed {
+        drop(cached.index.write());
+    }
+    if removed_any {
+        reclaim_memory(state);
+    }
+    if !cache::is_cache_prohibited(&workspace) {
+        SourceIndex::clear_cache(&workspace);
+    }
+    drop(guards);
+    Ok(())
 }
 
 impl CloneServer {
-    pub fn new(default_config: Config, root: PathBuf) -> Self {
-        let workspace_root = dunce::canonicalize(&root).unwrap_or(root);
+    pub fn new(default_config: Config) -> Self {
+        Self::with_reclaim_hook(default_config, None)
+    }
+
+    pub fn with_reclaim_hook(default_config: Config, on_reclaim: Option<fn()>) -> Self {
         Self {
             state: Arc::new(ServerState {
                 default_config,
                 user_config: crate::config::user_config_path(),
-                workspace_root,
+                max_cached_indexes: MAX_CACHED_INDEXES,
+                max_cached_bytes: MAX_CACHED_INDEX_BYTES,
+                idle_ttl: IDLE_INDEX_TTL,
+                on_reclaim,
                 indexes: Mutex::new(HashMap::new()),
+                build_locks: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    async fn with_index<T, F>(&self, scope: Option<&str>, f: F) -> Result<T, String>
+    pub fn reap_expired(&self) -> usize {
+        reap_expired_in(&self.state, Instant::now())
+    }
+
+    pub fn spawn_reaper(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(REAPER_INTERVAL);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let evicted = reap_expired_in(&state, Instant::now());
+                if evicted > 0 {
+                    tracing::debug!(evicted, "evicted idle MCP indexes");
+                }
+            }
+        })
+    }
+
+    async fn with_index<T, F>(
+        &self,
+        workspace: String,
+        scope: Option<String>,
+        f: F,
+    ) -> Result<T, String>
     where
         T: Send + 'static,
         F: FnOnce(&SourceIndex, &Config) -> T + Send + 'static,
     {
-        let scope = scope.unwrap_or(".").to_string();
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || run_with_index(&state, &scope, f))
-            .await
-            .map_err(|e| format!("scan task panicked: {e}"))?
+        let (mut cancel_guard, cancelled) = CancelOnDrop::new();
+        let result = tokio::task::spawn_blocking(move || {
+            run_with_index(&state, &workspace, scope.as_deref(), &cancelled, f)
+        })
+        .await
+        .map_err(|e| format!("scan task panicked: {e}"))?;
+        cancel_guard.disarm();
+        result
     }
 }
 
@@ -191,7 +521,9 @@ fn nullable_integer_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindClonesParams {
-    /// Subdirectory of the current working directory to scan; defaults to the working directory itself. Paths outside the working directory are rejected.
+    /// Absolute path to the agent's current working directory (workspace root). Must be the agent's working directory itself, NOT a subdirectory — use `scope` to narrow a scan to a subdirectory. Anchors the on-disk token cache and rejects `$HOME`, `/`, or system/daemon directories.
+    pub workspace: String,
+    /// Optional subdirectory inside `workspace` to scan (relative to `workspace` or absolute); defaults to `workspace`. Paths outside `workspace` are rejected, and the cache always stays at `workspace`.
     pub scope: Option<String>,
     /// Minimum number of lines for a clone group (default 7).
     #[schemars(schema_with = "nullable_integer_schema")]
@@ -210,9 +542,11 @@ pub struct FindClonesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindClonesInFileParams {
-    /// Path of the file to inspect, relative to the scope or absolute.
+    /// Absolute path to the agent's current working directory (workspace root). Must be the agent's working directory itself, NOT a subdirectory — use `scope` to narrow a scan to a subdirectory. Anchors the on-disk token cache and rejects `$HOME`, `/`, or system/daemon directories.
+    pub workspace: String,
+    /// Path of the file to inspect, relative to `scope` or `workspace`, or absolute inside `scope`.
     pub file: String,
-    /// Subdirectory of the current working directory to scan; defaults to the working directory itself. Paths outside the working directory are rejected.
+    /// Optional subdirectory inside `workspace` to scan (relative to `workspace` or absolute); defaults to `workspace`. Paths outside `workspace` are rejected, and the cache always stays at `workspace`.
     pub scope: Option<String>,
     /// Minimum number of lines for a clone group (default 7).
     #[schemars(schema_with = "nullable_integer_schema")]
@@ -231,7 +565,9 @@ pub struct FindClonesInFileParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindClonesForRegionParams {
-    /// Path of the file containing the region, relative to the scope or absolute.
+    /// Absolute path to the agent's current working directory (workspace root). Must be the agent's working directory itself, NOT a subdirectory — use `scope` to narrow a scan to a subdirectory. Anchors the on-disk token cache and rejects `$HOME`, `/`, or system/daemon directories.
+    pub workspace: String,
+    /// Path of the file containing the region, relative to `scope` or `workspace`, or absolute inside `scope`.
     pub file: String,
     /// First line of the region (1-based, inclusive).
     #[schemars(schema_with = "integer_schema")]
@@ -239,7 +575,7 @@ pub struct FindClonesForRegionParams {
     /// Last line of the region (1-based, inclusive).
     #[schemars(schema_with = "integer_schema")]
     pub end_line: u32,
-    /// Subdirectory of the current working directory to scan; defaults to the working directory itself. Paths outside the working directory are rejected.
+    /// Optional subdirectory inside `workspace` to scan (relative to `workspace` or absolute); defaults to `workspace`. Paths outside `workspace` are rejected, and the cache always stays at `workspace`.
     pub scope: Option<String>,
     /// Minimum number of lines for a clone group; defaults to min(config.min_lines, line span of the region).
     #[schemars(schema_with = "nullable_integer_schema")]
@@ -251,6 +587,12 @@ pub struct FindClonesForRegionParams {
     pub types: Option<Vec<CloneType>>,
     /// Allow consistent literal renames to match as clones.
     pub parameterize_literals: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReindexParams {
+    /// Absolute path to the agent's current working directory (workspace root). Must be the agent's working directory itself, NOT a subdirectory. Drops all in-memory indexes for this workspace and clears its on-disk cache.
+    pub workspace: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -318,17 +660,20 @@ fn to_dto(files: &[&SourceFile], group: &CloneGroup) -> CloneGroupDto {
     }
 }
 
-fn resolve_file(root: &Path, file: &str) -> Option<PathBuf> {
+fn resolve_file(workspace: &Path, scope: &Path, file: &str) -> Option<PathBuf> {
     let path = Path::new(file);
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let absolute = dunce::canonicalize(&absolute).ok()?;
-    // `root` is canonicalized at index build time; reject paths that escape it
-    // (e.g. via `..`), otherwise tools would read files outside the scope.
-    absolute.starts_with(root).then_some(absolute)
+    if path.is_absolute() {
+        let absolute = dunce::canonicalize(path).ok()?;
+        return absolute.starts_with(scope).then_some(absolute);
+    }
+    for base in [scope, workspace] {
+        if let Ok(absolute) = dunce::canonicalize(base.join(path))
+            && absolute.starts_with(scope)
+        {
+            return Some(absolute);
+        }
+    }
+    None
 }
 
 fn token_span_for_lines(
@@ -365,18 +710,21 @@ fn find_clones_in_index(
     Ok(ScanResponse::from_groups(index, groups))
 }
 
+fn resolve_file_in_index(index: &SourceIndex, file: &str) -> Result<PathBuf, String> {
+    resolve_file(index.cache_base(), index.root(), file).ok_or_else(|| {
+        format!(
+            "cannot resolve file `{file}` under `{}`",
+            index.root().display()
+        )
+    })
+}
+
 fn find_clones_in_file_from_index(
     index: &SourceIndex,
     config: &Config,
     params: FindClonesInFileParams,
 ) -> Result<ScanResponse, String> {
-    let resolved = resolve_file(index.root(), &params.file).ok_or_else(|| {
-        format!(
-            "cannot resolve file `{}` under `{}`",
-            params.file,
-            index.root().display()
-        )
-    })?;
+    let resolved = resolve_file_in_index(index, &params.file)?;
     let file_index = index.file_by_path(&resolved).ok_or_else(|| {
         format!(
             "`{}` is not a supported source file in the project",
@@ -411,13 +759,7 @@ fn find_clones_for_region_in_index(
             params.end_line, params.start_line
         ));
     }
-    let resolved = resolve_file(index.root(), &params.file).ok_or_else(|| {
-        format!(
-            "cannot resolve file `{}` under `{}`",
-            params.file,
-            index.root().display()
-        )
-    })?;
+    let resolved = resolve_file_in_index(index, &params.file)?;
     let parsed;
     let files: Vec<&SourceFile>;
     let (file, file_idx) = if let Some(i) = index.file_by_path(&resolved) {
@@ -468,15 +810,16 @@ fn find_clones_for_region_in_index(
 #[tool_router(server_handler)]
 impl CloneServer {
     #[tool(
-        description = "Find duplicated code across the project (or a subdirectory). Returns clone groups sorted by size; each group lists its file paths, line ranges, token count and clone type. Token-efficient: does not include source excerpts."
+        description = "Find duplicated code across `workspace` (or a subdirectory via `scope`). `workspace` is required and MUST be the agent's current working directory, NOT a subdirectory; pass `scope` to narrow a scan to a subdirectory while keeping the token cache anchored at `workspace`. Returns clone groups sorted by size; token-efficient (no source excerpts)."
     )]
     async fn find_clones(
         &self,
         Parameters(params): Parameters<FindClonesParams>,
     ) -> Result<Json<ScanResponse>, String> {
+        let workspace = params.workspace.clone();
         let scope = params.scope.clone();
         let response = self
-            .with_index(scope.as_deref(), move |index, config| {
+            .with_index(workspace, scope, move |index, config| {
                 find_clones_in_index(index, config, params)
             })
             .await?;
@@ -484,15 +827,16 @@ impl CloneServer {
     }
 
     #[tool(
-        description = "Find clones that involve a specific file. `file` may be relative to the project root or absolute."
+        description = "Find clones that involve a specific file. `workspace` is required and MUST be the agent's current working directory, NOT a subdirectory; pass `scope` to narrow scanning to a subdirectory while keeping the cache at `workspace`. `file` may be relative to `scope` or `workspace`, or absolute inside `scope`."
     )]
     async fn find_clones_in_file(
         &self,
         Parameters(params): Parameters<FindClonesInFileParams>,
     ) -> Result<Json<ScanResponse>, String> {
+        let workspace = params.workspace.clone();
         let scope = params.scope.clone();
         let response = self
-            .with_index(scope.as_deref(), move |index, config| {
+            .with_index(workspace, scope, move |index, config| {
                 find_clones_in_file_from_index(index, config, params)
             })
             .await?;
@@ -500,15 +844,16 @@ impl CloneServer {
     }
 
     #[tool(
-        description = "Check whether the code in `file` between `start_line` and `end_line` (1-based, inclusive) is duplicated elsewhere in the project. Returns clone groups that contain the region, including their other occurrences. If the file is not part of the index yet (e.g. newly created), it is parsed on the fly."
+        description = "Check whether the code in `file` between `start_line` and `end_line` (1-based, inclusive) is duplicated elsewhere in `workspace` (or `scope`). `workspace` is required and MUST be the agent's current working directory, NOT a subdirectory; pass `scope` to narrow scanning while keeping the cache at `workspace`. If the file is not part of the index yet (e.g. newly created), it is parsed on the fly."
     )]
     async fn find_clones_for_region(
         &self,
         Parameters(params): Parameters<FindClonesForRegionParams>,
     ) -> Result<Json<ScanResponse>, String> {
+        let workspace = params.workspace.clone();
         let scope = params.scope.clone();
         let response = self
-            .with_index(scope.as_deref(), move |index, config| {
+            .with_index(workspace, scope, move |index, config| {
                 find_clones_for_region_in_index(index, config, params)
             })
             .await?;
@@ -516,21 +861,15 @@ impl CloneServer {
     }
 
     #[tool(
-        description = "Rebuild the in-memory indexes and drop the on-disk token cache of the current working directory. The next scan re-indexes from scratch."
+        description = "Drop all in-memory indexes for `workspace` and clear its on-disk token cache. `workspace` is required and MUST be the agent's current working directory, NOT a subdirectory. The next scan re-indexes from scratch."
     )]
-    async fn reindex(&self) -> Result<Json<ReindexResponse>, String> {
+    async fn reindex(
+        &self,
+        Parameters(params): Parameters<ReindexParams>,
+    ) -> Result<Json<ReindexResponse>, String> {
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            let mut indexes = state
-                .indexes
-                .lock()
-                .map_err(|_| "index lock poisoned".to_string())?;
-            for (_, cached) in indexes.drain() {
-                // Wait for in-flight detections on the dropped index, otherwise
-                // they could write cache entries after the directory is cleared.
-                drop(cached.index.write());
-            }
-            SourceIndex::clear_cache(&state.workspace_root);
+            reindex_workspace(&state, &params.workspace)?;
             Ok(Json(ReindexResponse { ok: true }))
         })
         .await
@@ -551,83 +890,313 @@ mod tests {
         dir
     }
 
-    fn state_with_workspace(workspace: &Path) -> ServerState {
+    fn test_state() -> ServerState {
         ServerState {
             default_config: Config::default(),
             user_config: None,
-            workspace_root: dunce::canonicalize(workspace).unwrap(),
+            max_cached_indexes: MAX_CACHED_INDEXES,
+            max_cached_bytes: MAX_CACHED_INDEX_BYTES,
+            idle_ttl: IDLE_INDEX_TTL,
+            on_reclaim: None,
             indexes: Mutex::new(HashMap::new()),
+            build_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[test]
+    fn workspace_rejects_relative_home_root_and_daemon_dirs() {
+        let state = test_state();
+        let cancelled = AtomicBool::new(false);
+
+        let relative = run_with_index(&state, ".", None, &cancelled, |_, _| ());
+        assert!(relative.unwrap_err().contains("must be an absolute path"));
+
+        let fs_root = run_with_index(&state, "/", None, &cancelled, |_, _| ());
+        assert!(fs_root.unwrap_err().contains("not allowed"));
+
+        if let Some(home) = dirs::home_dir() {
+            let err = run_with_index(&state, home.to_str().unwrap(), None, &cancelled, |_, _| ())
+                .unwrap_err();
+            assert!(err.contains("not allowed"));
+        }
+
+        let parent = temp_dir("daemon-reject");
+        let daemon = parent.join("daemon-cwd");
+        fs::create_dir_all(&daemon).unwrap();
+        let err = run_with_index(
+            &state,
+            daemon.to_str().unwrap(),
+            None,
+            &cancelled,
+            |_, _| (),
+        )
+        .unwrap_err();
+        assert!(err.contains("not allowed"));
+        assert!(!daemon.join(".dup-detector").exists());
+        fs::remove_dir_all(&parent).ok();
     }
 
     #[test]
     fn scope_outside_workspace_is_rejected() {
         let workspace = temp_dir("scope-reject-ws");
         let elsewhere = temp_dir("scope-reject-out");
-        let state = state_with_workspace(&workspace);
-        let result = run_with_index(&state, elsewhere.to_str().unwrap(), |_, _| ());
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .contains("outside the working directory")
+        let state = test_state();
+        let cancelled = AtomicBool::new(false);
+        let result = run_with_index(
+            &state,
+            workspace.to_str().unwrap(),
+            Some(elsewhere.to_str().unwrap()),
+            &cancelled,
+            |_, _| (),
         );
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("outside workspace"));
         fs::remove_dir_all(&workspace).ok();
         fs::remove_dir_all(&elsewhere).ok();
     }
 
     #[test]
-    fn subdir_scope_uses_workspace_cache_dir() {
+    fn subdir_scope_uses_workspace_cache_dir_and_resolves_files() {
         let workspace = temp_dir("scope-cache-ws");
         let sub = workspace.join("sub");
         fs::create_dir_all(&sub).unwrap();
         let source = "fn f() {\n    let x = 1;\n    let y = 2;\n    let z = x + y;\n    println!(\"{z}\");\n}\n";
         fs::write(sub.join("a.rs"), source).unwrap();
         fs::write(sub.join("b.rs"), source).unwrap();
-        let state = state_with_workspace(&workspace);
+        fs::write(workspace.join("outside.rs"), source).unwrap();
+        let state = test_state();
+        let cancelled = AtomicBool::new(false);
         let entry_count = |dir: &Path| {
             fs::read_dir(dir)
                 .map(|entries| entries.count())
                 .unwrap_or(0)
         };
-        // Index the subdir scope first: the cache lands at the workspace root.
-        let scope = dunce::canonicalize(&sub).unwrap();
-        let files = run_with_index(&state, scope.to_str().unwrap(), |index, _| {
-            index.files().len()
-        })
+
+        let files = run_with_index(
+            &state,
+            workspace.to_str().unwrap(),
+            Some("sub"),
+            &cancelled,
+            |index, _| {
+                let ws = index.cache_base();
+                let sc = index.root();
+                assert!(resolve_file(ws, sc, "a.rs").is_some());
+                assert!(resolve_file(ws, sc, "sub/a.rs").is_some());
+                assert!(resolve_file(ws, sc, sub.join("a.rs").to_str().unwrap()).is_some());
+                assert!(resolve_file(ws, sc, "outside.rs").is_none());
+                index.files().len()
+            },
+        )
         .unwrap();
         assert_eq!(files, 2);
         assert!(workspace.join(".dup-detector").is_dir());
         assert!(!sub.join(".dup-detector").exists());
-        let count = entry_count(&workspace.join(".dup-detector"));
-        assert_eq!(count, 2);
-        // Indexing the whole workspace afterwards must reuse the same entries.
-        let root = dunce::canonicalize(&workspace).unwrap();
-        let files = run_with_index(&state, root.to_str().unwrap(), |index, _| {
-            index.files().len()
-        })
+        let sub_count = entry_count(&workspace.join(".dup-detector"));
+        assert_eq!(sub_count, 2);
+
+        let files = run_with_index(
+            &state,
+            workspace.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| index.files().len(),
+        )
         .unwrap();
-        assert_eq!(files, 2);
-        assert_eq!(entry_count(&workspace.join(".dup-detector")), count);
+        assert_eq!(files, 3);
+        assert_eq!(entry_count(&workspace.join(".dup-detector")), 3);
+        assert!(!sub.join(".dup-detector").exists());
         fs::remove_dir_all(&workspace).ok();
     }
 
     #[test]
-    fn reindex_clears_workspace_cache_and_drops_indexes() {
-        let workspace = temp_dir("reindex-ws");
-        fs::write(workspace.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
-        let state = state_with_workspace(&workspace);
-        let root = dunce::canonicalize(&workspace).unwrap();
-        run_with_index(&state, root.to_str().unwrap(), |index, _| {
-            assert_eq!(index.files().len(), 1)
-        })
+    fn hidden_workspace_scans_without_creating_cache() {
+        let parent = temp_dir("hidden-ws-parent");
+        let hidden = parent.join(".hidden-ws");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+        let state = test_state();
+        let cancelled = AtomicBool::new(false);
+        let files = run_with_index(
+            &state,
+            hidden.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| index.files().len(),
+        )
         .unwrap();
-        assert!(!state.indexes.lock().unwrap().is_empty());
-        assert!(workspace.join(".dup-detector").is_dir());
-        state.indexes.lock().unwrap().clear();
-        SourceIndex::clear_cache(&state.workspace_root);
-        assert!(!workspace.join(".dup-detector").exists());
-        fs::remove_dir_all(&workspace).ok();
+        assert_eq!(files, 1);
+        assert!(!hidden.join(".dup-detector").exists());
+        let canonical = dunce::canonicalize(&hidden).unwrap();
+        if let Some(user_dir) = cache::user_cache_dir(&canonical) {
+            assert!(!user_dir.exists());
+        }
+        fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn reindex_clears_only_target_workspace() {
+        let ws_a = temp_dir("reindex-ws-a");
+        let ws_b = temp_dir("reindex-ws-b");
+        fs::write(ws_a.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+        fs::write(ws_b.join("b.rs"), "fn b() { let y = 2; }\n").unwrap();
+        let state = test_state();
+        let cancelled = AtomicBool::new(false);
+        run_with_index(
+            &state,
+            ws_a.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| {
+                assert_eq!(index.files().len(), 1);
+            },
+        )
+        .unwrap();
+        run_with_index(
+            &state,
+            ws_b.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| {
+                assert_eq!(index.files().len(), 1);
+            },
+        )
+        .unwrap();
+        assert_eq!(state.indexes.lock().unwrap().len(), 2);
+        assert!(ws_a.join(".dup-detector").is_dir());
+        assert!(ws_b.join(".dup-detector").is_dir());
+
+        reindex_workspace(&state, ws_a.to_str().unwrap()).unwrap();
+        assert!(!ws_a.join(".dup-detector").exists());
+        assert!(ws_b.join(".dup-detector").is_dir());
+        assert_eq!(state.indexes.lock().unwrap().len(), 1);
+
+        fs::remove_dir_all(&ws_a).ok();
+        fs::remove_dir_all(&ws_b).ok();
+    }
+
+    #[test]
+    fn idle_ttl_evicts_expired_indexes() {
+        let ws = temp_dir("idle-ttl");
+        fs::write(ws.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+        let mut state = test_state();
+        state.idle_ttl = Duration::from_millis(20);
+        let cancelled = AtomicBool::new(false);
+        run_with_index(&state, ws.to_str().unwrap(), None, &cancelled, |_, _| ()).unwrap();
+        assert_eq!(state.indexes.lock().unwrap().len(), 1);
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(reap_expired_in(&state, Instant::now()), 1);
+        assert!(state.indexes.lock().unwrap().is_empty());
+        fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn memory_budget_evicts_lru_and_drops_oversized_indexes() {
+        let ws_a = temp_dir("budget-a");
+        let ws_b = temp_dir("budget-b");
+        fs::write(ws_a.join("a.rs"), "fn a() { let x = 1; let y = 2; }\n").unwrap();
+        fs::write(ws_b.join("b.rs"), "fn b() { let x = 1; let y = 2; }\n").unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        let mut tiny = test_state();
+        tiny.max_cached_bytes = 1;
+        let files = run_with_index(
+            &tiny,
+            ws_a.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| index.files().len(),
+        )
+        .unwrap();
+        assert_eq!(files, 1);
+        assert!(
+            tiny.indexes.lock().unwrap().is_empty(),
+            "oversized index must not stay cached in memory"
+        );
+
+        let mut single_fit = test_state();
+        let measured = run_with_index(
+            &single_fit,
+            ws_a.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| index.estimated_bytes(),
+        )
+        .unwrap();
+        single_fit.max_cached_bytes = measured + 64;
+        run_with_index(
+            &single_fit,
+            ws_b.to_str().unwrap(),
+            None,
+            &cancelled,
+            |index, _| assert_eq!(index.files().len(), 1),
+        )
+        .unwrap();
+        assert_eq!(single_fit.indexes.lock().unwrap().len(), 1);
+        let remaining = single_fit
+            .indexes
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .workspace
+            .clone();
+        assert_eq!(remaining, dunce::canonicalize(&ws_b).unwrap());
+
+        fs::remove_dir_all(&ws_a).ok();
+        fs::remove_dir_all(&ws_b).ok();
+    }
+
+    #[test]
+    fn mcp_tool_schemas_require_workspace_root() {
+        let tools = CloneServer::tool_router().list_all();
+        assert_eq!(tools.len(), 4);
+        for tool in tools {
+            let desc = tool.description.as_deref().unwrap_or_default();
+            assert!(
+                desc.contains("workspace") && desc.contains("NOT a subdirectory"),
+                "tool {} description should explain workspace rule: {desc}",
+                tool.name
+            );
+            let required = tool
+                .input_schema
+                .get("required")
+                .and_then(|v| v.as_array())
+                .expect("required array");
+            assert!(
+                required
+                    .iter()
+                    .any(|item| item.as_str() == Some("workspace")),
+                "tool {} must require `workspace`",
+                tool.name
+            );
+            let ws_desc = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("workspace"))
+                .and_then(|w| w.get("description"))
+                .and_then(|d| d.as_str())
+                .unwrap_or_default();
+            assert!(
+                ws_desc.contains("NOT a subdirectory"),
+                "tool {} workspace param description must state NOT a subdirectory: {ws_desc}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_request_does_not_cache_index() {
+        let ws = temp_dir("cancelled-req");
+        fs::write(ws.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+        let state = test_state();
+        let cancelled = AtomicBool::new(true);
+        let result = run_with_index(&state, ws.to_str().unwrap(), None, &cancelled, |_, _| ());
+        assert!(result.is_err());
+        assert!(state.indexes.lock().unwrap().is_empty());
+        assert!(!ws.join(".dup-detector").exists());
+        fs::remove_dir_all(&ws).ok();
     }
 
     #[test]
@@ -657,7 +1226,9 @@ fn ensure_xobject_resource() -> Result<()> {
             ..Config::default()
         };
         let index = SourceIndex::build_with_cache(&workspace, &config, None).unwrap();
+        let ws = workspace.to_str().unwrap().to_string();
         let region_params = |parameterize_literals| FindClonesForRegionParams {
+            workspace: ws.clone(),
             file: "a.rs".to_string(),
             start_line: 2,
             end_line: 6,
@@ -685,6 +1256,7 @@ fn ensure_xobject_resource() -> Result<()> {
         }));
 
         let file_params = |parameterize_literals| FindClonesInFileParams {
+            workspace: ws.clone(),
             file: "a.rs".to_string(),
             scope: None,
             min_lines: Some(5),

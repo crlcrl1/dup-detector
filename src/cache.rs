@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::config::{CONFIG_DIR_NAME, CacheLocation};
+use crate::config::{CONFIG_DIR_NAME, CacheLocation, user_config_dir};
 use crate::model::{
     FLAG_CONTAINER_START, FLAG_UNIT_END, FLAG_UNIT_START, Slice, SourceFile, Token, TokenKind,
 };
@@ -60,9 +60,119 @@ fn user_cache_dir_in(base: &Path, root: &Path) -> PathBuf {
     base.join(format!("{key:016x}"))
 }
 
-/// Cache directory for `root` according to `location`; `None` when the user
-/// cache root cannot be resolved.
+pub fn is_cache_prohibited(root: &Path) -> bool {
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let home = dirs::home_dir().map(|dir| dunce::canonicalize(&dir).unwrap_or(dir));
+    is_cache_prohibited_with_home(&canonical, home.as_deref())
+}
+
+pub fn is_workspace_prohibited(root: &Path) -> bool {
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let home = dirs::home_dir().map(|dir| dunce::canonicalize(&dir).unwrap_or(dir));
+    is_workspace_prohibited_with_home(&canonical, home.as_deref())
+}
+
+fn is_cache_prohibited_with_home(root: &Path, home: Option<&Path>) -> bool {
+    is_workspace_prohibited_with_home(root, home) || has_hidden_component(root)
+}
+
+fn is_workspace_prohibited_with_home(root: &Path, home: Option<&Path>) -> bool {
+    if !root
+        .components()
+        .any(|part| matches!(part, Component::Normal(_)))
+    {
+        return true;
+    }
+    if let Some(home) = home {
+        if home.starts_with(root) {
+            return true;
+        }
+        if cfg!(target_os = "macos") && root.starts_with(home.join("Library")) {
+            return true;
+        }
+    }
+    if is_system_or_daemon_dir(root) {
+        return true;
+    }
+    for dir in [user_config_dir(), user_cache_root(), dirs::runtime_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+        if root.starts_with(dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_hidden_component(path: &Path) -> bool {
+    path.components().any(
+        |part| matches!(part, Component::Normal(name) if name.as_encoded_bytes().starts_with(b".")),
+    )
+}
+
+fn is_system_or_daemon_dir(root: &Path) -> bool {
+    const EXACT: &[&str] = &["/tmp", "/private/tmp", "/var", "/private/var"];
+    const SUBTREES: &[&str] = &[
+        "/run",
+        "/var/run",
+        "/private/var/run",
+        "/var/lib",
+        "/private/var/lib",
+        "/var/db",
+        "/private/var/db",
+        "/var/spool",
+        "/private/var/spool",
+        "/var/log",
+        "/private/var/log",
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/System",
+        "/Library",
+        "/proc",
+        "/sys",
+        "/dev",
+    ];
+    if EXACT.iter().any(|dir| root == Path::new(dir))
+        || SUBTREES.iter().any(|dir| root.starts_with(Path::new(dir)))
+    {
+        return true;
+    }
+    if root.components().any(|part| {
+        matches!(
+            part,
+            Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case("daemon-cwd")
+        )
+    }) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        for var in ["SystemRoot", "ProgramData"] {
+            if let Some(dir) = std::env::var_os(var) {
+                let dir = PathBuf::from(dir);
+                let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+                if root.starts_with(dir) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cache directory for `root` according to `location`; `None` when caching is
+/// prohibited for `root` or the user cache root cannot be resolved.
 pub fn dir_for(root: &Path, location: CacheLocation) -> Option<PathBuf> {
+    if is_cache_prohibited(root) {
+        return None;
+    }
     match location {
         CacheLocation::Project => Some(dir_in(root)),
         CacheLocation::UserCache => user_cache_dir(root),
@@ -659,5 +769,83 @@ mod tests {
         assert!(unmounted.is_dir());
         clear(&base).unwrap();
         clear(&live_root).unwrap();
+    }
+
+    #[test]
+    fn prohibits_cache_for_home_root_hidden_and_daemon_dirs() {
+        let home = Path::new("/Users/alice");
+        assert!(is_cache_prohibited_with_home(Path::new("/"), Some(home)));
+        assert!(is_workspace_prohibited_with_home(
+            Path::new("/"),
+            Some(home)
+        ));
+        assert!(is_cache_prohibited_with_home(home, Some(home)));
+        assert!(is_workspace_prohibited_with_home(home, Some(home)));
+        assert!(is_cache_prohibited_with_home(
+            Path::new("/Users"),
+            Some(home)
+        ));
+        assert!(is_workspace_prohibited_with_home(
+            Path::new("/Users"),
+            Some(home)
+        ));
+        assert!(is_cache_prohibited_with_home(
+            Path::new("/Users/alice/.config/nvim"),
+            Some(home)
+        ));
+        assert!(!is_workspace_prohibited_with_home(
+            Path::new("/Users/alice/.config/nvim"),
+            Some(home)
+        ));
+        assert!(is_cache_prohibited_with_home(
+            Path::new("/Users/alice/.grok/agent-host-daemon/daemon-cwd"),
+            Some(home)
+        ));
+        assert!(is_workspace_prohibited_with_home(
+            Path::new("/Users/alice/.grok/agent-host-daemon/daemon-cwd"),
+            Some(home)
+        ));
+        assert!(is_cache_prohibited_with_home(
+            Path::new("/var/run/service"),
+            Some(home)
+        ));
+        assert!(is_cache_prohibited_with_home(Path::new("/tmp"), Some(home)));
+        assert!(!is_cache_prohibited_with_home(
+            Path::new("/tmp/project"),
+            Some(home)
+        ));
+        assert!(!is_cache_prohibited_with_home(
+            Path::new("/Users/alice/SFT_data"),
+            Some(home)
+        ));
+        assert!(!is_workspace_prohibited_with_home(
+            Path::new("/Users/alice/SFT_data"),
+            Some(home)
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_cache_prohibited_with_home(
+                Path::new("/Users/alice/Library/Application Support/foo"),
+                Some(home)
+            ));
+            assert!(is_workspace_prohibited_with_home(
+                Path::new("/Users/alice/Library/Application Support/foo"),
+                Some(home)
+            ));
+        }
+
+        if let Some(real_home) = dirs::home_dir() {
+            assert_eq!(dir_for(&real_home, CacheLocation::Project), None);
+            assert_eq!(dir_for(&real_home, CacheLocation::UserCache), None);
+        }
+        assert_eq!(dir_for(Path::new("/"), CacheLocation::Project), None);
+        assert_eq!(
+            dir_for(Path::new("/tmp/.hidden/project"), CacheLocation::Project),
+            None
+        );
+        assert_eq!(
+            dir_for(Path::new("/tmp/.hidden/project"), CacheLocation::UserCache),
+            None
+        );
     }
 }

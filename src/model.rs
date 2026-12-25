@@ -419,6 +419,40 @@ impl SourceFile {
     pub(crate) fn cached_span_meta(&self, compute: impl FnOnce() -> SpanMeta) -> &Arc<SpanMeta> {
         self.span_meta.get_or_init(|| Arc::new(compute()))
     }
+
+    pub fn estimated_bytes(&self) -> usize {
+        let text_bytes = match &self.text {
+            Text::Owned(text) => text.capacity(),
+            Text::Mapped(_) => 0,
+        };
+        let seeds_bytes = self
+            .seeds
+            .lock()
+            .ok()
+            .and_then(|cached| {
+                cached
+                    .as_ref()
+                    .map(|entry| entry.signatures.len() * size_of::<u64>())
+            })
+            .unwrap_or(0);
+        let meta_bytes = self
+            .span_meta
+            .get()
+            .map(|meta| {
+                meta.pairs.len() * size_of::<u32>()
+                    + meta.balance.len() * size_of::<i32>()
+                    + meta.next_lower.len() * size_of::<u32>()
+            })
+            .unwrap_or(0);
+        size_of::<Self>()
+            + self.path.as_os_str().len()
+            + text_bytes
+            + self.tokens.len() * size_of::<Token>()
+            + self.hashes.len() * size_of::<u64>()
+            + self.line_starts.len() * size_of::<u32>()
+            + seeds_bytes
+            + meta_bytes
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

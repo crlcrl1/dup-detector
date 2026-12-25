@@ -186,17 +186,22 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+fn reclaim_allocator_memory() {
+    rayon::broadcast(|_| mimalloc::collect(true));
+    mimalloc::collect(true);
+}
+
 fn run_mcp() -> anyhow::Result<()> {
-    let root = std::env::current_dir().context("cannot resolve the current directory")?;
-    let config = Config::load_or_default(&root)
-        .with_context(|| format!("failed to load config from {}", root.display()))?;
-    let server = CloneServer::new(config, root);
+    let server = CloneServer::with_reclaim_hook(Config::default(), Some(reclaim_allocator_memory));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        let reaper = server.spawn_reaper();
         let running = rmcp::serve_server(server, rmcp::transport::stdio()).await?;
-        running.waiting().await?;
+        let result = running.waiting().await;
+        reaper.abort();
+        result?;
         Ok(())
     })
 }

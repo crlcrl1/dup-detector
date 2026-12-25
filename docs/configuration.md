@@ -11,9 +11,9 @@ The same file name is read from two levels and merged key by key:
   `%APPDATA%\dup-detector\dup-detector.toml` on Windows. It applies to every
   project on the machine.
 - **Project-level**: put a `dup-detector.toml` at the project root. It is read
-  at startup by searching upwards from the scanned path for `scan`, and from the
-  server's working directory and each `scope` root for the MCP server, so
-  scanning a subdirectory still finds the project config.
+  at startup by searching upwards from the scanned path for `scan`, and from each
+  requested `scope`/`workspace` root for the MCP server, so scanning a
+  subdirectory still finds the project config.
 
 Keys present in the project-level file win; the remaining keys fall back to the
 user-level file and then to the built-in defaults. The `mcp` and `lsp` servers
@@ -59,9 +59,10 @@ directory instead — `~/.cache/dup-detector/<hash of the root>` on Linux,
 on Windows — which keeps the project tree clean. The `reindex` tool clears both
 locations, so switching the setting never leaves stale entries behind. This is
 usually set in the user-level file, but a project-level value overrides it.
-For the MCP server the root is always the server's startup directory: the
+For the MCP server the cache root is always the requested `workspace`: the
 `scope` parameter never changes where the cache lives. The `scan` CLI and the
-LSP server use the scanned/workspace root as usual. Cache entries additionally
+LSP server use the scanned/workspace root as usual. No on-disk cache is ever
+created for `$HOME`, `/`, hidden dot-directories, or system/daemon directories. Cache entries additionally
 record a fingerprint of the grammar (kind names, ABI version, plugin kind
 overrides), so upgrading a grammar or changing a plugin manifest invalidates
 stale tokens even when the source file itself is unchanged.
